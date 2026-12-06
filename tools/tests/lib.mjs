@@ -55,15 +55,19 @@ export async function until(page, fn, arg, timeout = 15000) {
 }
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const snap = (page) => page.evaluate(() => {
-  const g = __duel.game, m = g.match, P = (p) => ({ name: p.name, side: p.side, hp: p.hp, alive: p.alive, emote: p.emote, pos: p.pos.toArray().map((v) => +v.toFixed(2)), yaw: +p.yaw.toFixed(3) });
+  const g = __duel.game, m = g.match, P = (p) => ({ name: p.name, side: p.side, hp: p.hp, alive: p.alive, emote: p.emote, gun: p.gun, grounded: p.grounded, pos: p.pos.toArray().map((v) => +v.toFixed(2)), yaw: +p.yaw.toFixed(3) });
   return { inMatch: g.inMatch, phase: m.phase, mode: m.mode, round: m.round, score: { ...m.score }, outcome: m.outcome, result: m.result, rematch: { ...m.rematch }, peerGone: m.peerGone,
     spectating: m.spectating(), canAct: m.canAct(), me: P(g.me), foe: P(g.foe), linkOpen: !!(m.link && m.link.open), linkKind: m.link && m.link.kind };
 });
 
-// Shorter rounds so long tests finish quickly. Applied identically in every page given.
+// Shorter rounds so long tests finish quickly. Applied identically in every page given. COOLDOWN (seconds) is
+// given to every gun on the ladder; everything else about the guns (delay, spread, drop, ...) is left as it is.
 export async function quick(pages, over = {}) {
-  const cfg = Object.assign({ COUNTDOWN_SECONDS: 0.4, END_SECONDS: 0.6, SPAWN_PROTECT: 0.15, FIRE_COOLDOWN: 0.3 }, over);
-  for (const p of pages) await p.evaluate((c) => Object.assign(__duel.CFG, c), cfg);
+  const cfg = Object.assign({ COUNTDOWN_SECONDS: 0.4, END_SECONDS: 0.6, SPAWN_PROTECT: 0.15, COOLDOWN: 0.3 }, over);
+  for (const p of pages) await p.evaluate(async (c) => {
+    const { COOLDOWN, ...rest } = c; Object.assign(__duel.CFG, rest);
+    const { GUNS } = await import('/js/guns.js'); for (const g of GUNS) g.cooldown = COOLDOWN;
+  }, cfg);
 }
 
 // Records game events in the page so tests can ask what was emitted: window.__ev = [{name, ...}]
@@ -72,8 +76,8 @@ export async function recordEvents(page) {
     if (window.__ev) return;
     const g = __duel.game; window.__ev = [];
     const who = (p) => (p === g.me ? 'me' : p === g.foe ? 'foe' : null);
-    for (const n of ['countdown', 'roundStart', 'roundEnd', 'matchEnd', 'hit', 'chat', 'shot'])
-      g.on(n, (d) => __ev.push({ name: n, round: g.match.round, victim: who(d.victim), winner: who(d.winner), loser: who(d.loser), who: who(d.who), draw: d.draw, won: d.won, text: d.text }));
+    for (const n of ['countdown', 'roundStart', 'roundEnd', 'matchEnd', 'hit', 'chat', 'shot', 'promote', 'jump', 'land'])
+      g.on(n, (d) => __ev.push({ name: n, round: g.match.round, victim: who(d.victim), winner: who(d.winner), loser: who(d.loser), who: who(d.who), draw: d.draw, won: d.won, text: d.text, from: d.from, to: d.to }));
   });
 }
 export const events = (page, name) => page.evaluate((n) => (window.__ev || []).filter((e) => !n || e.name === n), name);
@@ -103,7 +107,7 @@ export const findSpots = (page) => page.evaluate(async () => {
 // Puts each player on their spot (each browser moves only its own player) and waits until the
 // other browser shows them there.
 export async function place(a, b, spots) {
-  const put = (p) => p.evaluate((s) => { const g = __duel.game, at = s[g.me.side]; g.me.pos.set(at[0], at[1], at[2]); g.me.yaw = g.me.side === 0 ? 0 : Math.PI; g.me.pitch = 0; }, spots);
+  const put = (p) => p.evaluate((s) => { const g = __duel.game, at = s[g.me.side]; g.me.pos.set(at[0], at[1], at[2]); g.me.vy = 0; g.me.grounded = true; g.me.yaw = g.me.side === 0 ? 0 : Math.PI; g.me.pitch = 0; }, spots);
   await put(a); await put(b);
   const seen = (p) => until(p, (s) => { const g = __duel.game, at = s[g.foe.side]; return Math.hypot(g.foe.pos.x - at[0], g.foe.pos.z - at[2]) < 0.15; }, spots, 15000);
   return (await seen(a)) && (await seen(b));

@@ -42,6 +42,11 @@ body.noaim #ring{display:none}
 #ring.ready .track{stroke:rgba(0,0,0,.2)}
 #ring.off{opacity:.25}
 /* "shot blocked": a small red cross on the dot when the bullet would stop well short of what the dot is on */
+/* Spread ring (hud.js sizes it in real pixels, so it is not zoomed with the rest): the shot lands inside it. */
+#spread{position:absolute;left:50%;top:50%;width:14px;height:14px;transform:translate(-50%,-50%);border-radius:50%;box-sizing:border-box;border:1.5px solid rgba(255,255,255,.9);box-shadow:0 0 0 1px rgba(0,0,0,.55),inset 0 0 0 1px rgba(0,0,0,.4);opacity:0;pointer-events:none;transition:border-color .1s}
+#spread.on{opacity:.9}
+#spread.true{border-color:var(--brass)}
+body.noaim #spread{display:none}
 #blocked{position:absolute;left:50%;top:50%;width:0;height:0;opacity:0;transition:opacity .09s}
 #blocked.on{opacity:1}
 #blocked i{position:absolute;width:16px;height:3px;left:-8px;top:-1.5px;background:#ff5a3c;border-radius:1px;box-shadow:0 0 0 1px rgba(0,0,0,.7)}
@@ -67,6 +72,19 @@ body.noaim #ring{display:none}
 .pips{display:inline-flex;gap:4px}
 .pips i{width:11px;height:11px;border-radius:50%;border:1.5px solid rgba(246,234,210,.8);box-sizing:border-box;background:rgba(0,0,0,.3)}
 .pips i.on{background:var(--tint,var(--brass));border-color:#fff}
+.pips i.cur{border-color:var(--brass);box-shadow:0 0 0 2px rgba(227,178,74,.45)}
+#scorebar .gun{font-size:12px;color:var(--dim);letter-spacing:.03em;margin-top:-2px}
+#scorebar .gun.me{text-align:right}
+#scorebar .gun.mid{text-align:center;font-size:10px;text-transform:uppercase;letter-spacing:.1em;opacity:.7}
+#gun-name{font-family:var(--slab);font-size:15px}
+/* "New gun" card: shown while the round after a kill counts down. */
+#promo{position:absolute;left:0;right:0;top:36%;text-align:center;opacity:0;pointer-events:none;zoom:var(--ui,1)}
+#promo.on{animation:promo 2.8s ease-out both}
+@keyframes promo{0%{opacity:0;transform:scale(1.25)}9%{opacity:1;transform:scale(1)}80%{opacity:1}100%{opacity:0}}
+#promo-top{font-family:var(--slab);font-size:14px;text-transform:uppercase;letter-spacing:.22em;color:var(--brass);text-shadow:0 1px 0 #000,0 0 6px #000}
+#promo-name{font-family:var(--slab);font-size:38px;line-height:1.1;text-shadow:0 3px 0 rgba(0,0,0,.55),0 0 18px rgba(0,0,0,.6)}
+#promo-rung{font-family:var(--slab);font-size:15px;color:#ffd978;text-shadow:0 1px 0 #000,0 0 6px #000}
+#promo-sub{font-size:15px;margin-top:2px;text-shadow:0 1px 0 #000,0 0 6px #000,0 0 10px rgba(0,0,0,.8)}
 
 #banner{position:absolute;left:0;right:0;top:22%;text-align:center;opacity:0;transition:opacity .25s}
 #banner.on{opacity:1}

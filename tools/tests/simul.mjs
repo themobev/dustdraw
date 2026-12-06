@@ -41,6 +41,7 @@ for (const p of [a, b]) await p.evaluate(() => { __duel.game.me.hp = 1; });
 await Promise.all([a, b].map((p) => p.evaluate(() => { const g = __duel.game; g.match.playerHit(g.me, {}); })));
 check('round 2 resolves in both browsers', (await settled(a, 2)) && (await settled(b, 2)));
 sa = await snap(a); sb = await snap(b);
+check('a draw moves nobody up the gun ladder', sa.me.gun === 0 && sa.foe.gun === 0 && sb.me.gun === 0 && sb.foe.gun === 0, [sa.me.gun, sa.foe.gun, sb.me.gun, sb.foe.gun]);
 check('again a draw with no score on both sides', sa.outcome === 'draw' && sb.outcome === 'draw' && sa.score.me + sa.score.foe + sb.score.me + sb.score.foe === 0, [sa.outcome, sb.outcome, sa.score, sb.score]);
 
 // ---- round 3: only one goes down, over the same slow link ----

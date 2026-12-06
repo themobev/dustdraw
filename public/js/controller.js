@@ -1,7 +1,10 @@
 // Input, movement and the over-the-shoulder camera.
 // Contract: createController(game) -> {
 //   input: { fire:boolean (trigger held), locked:boolean, keys:{} , look(dx,dy) }   // tests may write to these
-//   update(dt, me, canAct)             // applies look always; walking and dash only when canAct
+//   update(dt, me, canAct)             // applies look always; walking, jumping and dashing only when canAct.
+//                                      // Gravity always applies. Space jumps (once, from the ground), Shift dashes
+//                                      // (on the ground or once per airtime). Height lives in me.pos.y / me.vy /
+//                                      // me.grounded; the numbers are CFG.JUMP_HEIGHT, GRAVITY, AIR_* (config.js)
 //   updateCamera(dt, target, spectate) // places game.camera behind target's shoulder, never inside geometry
 //   aimRay() -> { origin:Vector3, dir:Vector3 }   // through the centre dot
 //   addRecoil(pitch, yaw), shake(amount)
@@ -10,7 +13,9 @@
 //   sensitivity            mouse-look multiplier, default 1
 //   shoulder               +1 = camera over the right shoulder, -1 = left (read/write); swapShoulder() toggles (Q).
 //                          update() copies it to me.hand, so the character holds the revolver on that side
-//   input.dash, input.swap one-shot flags (set true to dash / swap shoulder on the next update), input.dx/dy
+//   input.dash, input.jump, input.swap   one-shot flags (set true to dash / jump / swap shoulder on the next
+//                          update), input.dx/dy
+//   Emits the game events jump {who} and land {who, speed} for the local player.
 //   view                   read-only snapshot of the camera rig for tests and the HUD: { head, pivot, dist, wantDist,
 //                          sideFrac, fade, radius, emote, tucked }
 //   The camera also has a framing for the moment after the local player is shot down (TUNE.FALL_*): updateCamera
@@ -34,7 +39,7 @@
 // tucked in instead: a small sideways slide rather than a jump to the head and back.
 import * as THREE from 'three';
 import { CFG } from './config.js';
-import { moveCylinder, sweepBox } from './physics.js';
+import { moveCylinder, sweepBox, stepVertical } from './physics.js';
 import { lookDir } from './state.js';
 
 export const TUNE = {
@@ -49,6 +54,9 @@ export const TUNE = {
   DECEL: 45,             // m/s^2 when no direction is held (stop in ~0.12 s)
   DASH_EXIT_SPEED: 1.0,  // speed carried out of a dash, as a multiple of walk speed
   DASH_BUFFER: 0.12,     // a dash pressed this many seconds before the cooldown ends still fires
+  JUMP_BUFFER: 0.1,      // a jump pressed this many seconds before landing still fires on touchdown
+  COYOTE: 0.08,          // seconds after walking off an edge during which the jump still works
+                         //   (jump height, gravity and air control are shared with the bot: CFG in config.js)
 
   // ---- shoulder camera ----
   FOV: 68,               // vertical field of view in degrees (null leaves the camera's own value alone)
@@ -119,11 +127,11 @@ export function createController(game) {
 
   // ------------------------------------------------------------------ input
   const input = {
-    fire: false, locked: false, keys: {}, dx: 0, dy: 0, dash: false, swap: false,
+    fire: false, locked: false, keys: {}, dx: 0, dy: 0, dash: false, jump: false, swap: false,
     look(dx, dy) { this.dx += dx; this.dy += dy; },
   };
   const typing = (e) => { const t = e.target && e.target.tagName; return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT'; };
-  const release = () => { for (const k in input.keys) input.keys[k] = false; input.fire = false; input.dash = input.swap = false; input.dx = input.dy = 0; };
+  const release = () => { for (const k in input.keys) input.keys[k] = false; input.fire = false; input.dash = input.jump = input.swap = false; input.dx = input.dy = 0; };
 
   // Every path that captures the mouse goes through here, so the mouse always feels the same: raw input (no OS
   // acceleration) where the browser supports it, the ordinary kind otherwise. Browsers only grant this from a
@@ -167,7 +175,8 @@ export function createController(game) {
   document.addEventListener('keydown', (e) => {
     if (typing(e)) return;
     if (!e.repeat) {
-      if (e.code === 'Space') input.dash = true;
+      if (e.code === 'Space') input.jump = true;
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') input.dash = true;
       if (e.code === 'KeyQ') input.swap = true;
     }
     input.keys[e.code] = true;
@@ -179,14 +188,15 @@ export function createController(game) {
 
   // ------------------------------------------------------------------ movement state
   let dashX = 0, dashZ = -1, dashWant = 0;       // dash direction; seconds a buffered dash press stays valid
-  let prevSpace = false, prevQ = false;
+  let prevSpace = false, prevShift = false, prevQ = false;
+  let jumpWant = 0, coyote = 0;                   // seconds a buffered jump press stays valid; seconds of coyote time left
   let kickP = 0, kickY = 0, recP = 0, recY = 0;   // recoil still to apply; recoil still to settle back
   let lastX = 0, lastZ = 0, haveLast = false;
 
   function update(dt, me, canAct) {
     const k = input.keys;
     // A round reset teleports the player: forget recoil in flight so it does not drift the fresh view.
-    if (haveLast && (me.pos.x - lastX) ** 2 + (me.pos.z - lastZ) ** 2 > TUNE.TELEPORT * TUNE.TELEPORT) { kickP = kickY = recP = recY = 0; dashWant = 0; }
+    if (haveLast && (me.pos.x - lastX) ** 2 + (me.pos.z - lastZ) ** 2 > TUNE.TELEPORT * TUNE.TELEPORT) { kickP = kickY = recP = recY = 0; dashWant = 0; jumpWant = 0; }
 
     // ---- look (always) ----
     const sens = TUNE.SENS * api.sensitivity;
@@ -213,9 +223,23 @@ export function createController(game) {
 
     // ---- walk and dash ----
     me.dashCd = Math.max(0, me.dashCd - dt);
-    const space = !!k.Space;
-    if (input.dash || (space && !prevSpace)) dashWant = TUNE.DASH_BUFFER;
-    prevSpace = space; input.dash = false;
+    const space = !!k.Space, shift = !!(k.ShiftLeft || k.ShiftRight);
+    if (input.jump || (space && !prevSpace)) jumpWant = TUNE.JUMP_BUFFER;
+    if (input.dash || (shift && !prevShift)) dashWant = TUNE.DASH_BUFFER;
+    prevSpace = space; prevShift = shift; input.dash = input.jump = false;
+
+    // ---- jump, gravity, landing (before the horizontal move, so that move happens at this frame's height) ----
+    const colliders = game.world.colliders;
+    if (me.grounded) { coyote = TUNE.COYOTE; me.airDashed = false; } else coyote = Math.max(0, coyote - dt);
+    if (canAct && jumpWant > 0 && (me.grounded || coyote > 0)) {
+      jumpWant = 0; coyote = 0; me.grounded = false; me.vy = Math.sqrt(2 * CFG.GRAVITY * CFG.JUMP_HEIGHT);
+      game.emit('jump', { who: me });
+    }
+    if (!canAct) jumpWant = 0;
+    const landed = stepVertical(colliders, me, dt, CFG.GRAVITY * (me.dashT > 0 && !me.grounded ? CFG.AIR_DASH_GRAVITY : 1));
+    if (landed) game.emit('land', { who: me, speed: landed });
+    jumpWant = Math.max(0, jumpWant - dt);
+    const air = !me.grounded;
 
     let vx = me.moveX, vz = me.moveZ;             // me.moveX/Z is the velocity state (so a spawn reset zeroes it)
     let stepX = 0, stepZ = 0;
@@ -223,8 +247,9 @@ export function createController(game) {
       const f = (k.KeyW ? 1 : 0) - (k.KeyS ? 1 : 0), r = (k.KeyD ? 1 : 0) - (k.KeyA ? 1 : 0);
       const s = Math.sin(me.yaw), c = Math.cos(me.yaw), l = Math.hypot(f, r) || 1;
       const wx = (-s * f + c * r) / l, wz = (-c * f - s * r) / l, moving = f !== 0 || r !== 0;
-      if (dashWant > 0 && me.dashCd <= 0 && me.dashT <= 0) {
+      if (dashWant > 0 && me.dashCd <= 0 && me.dashT <= 0 && !(air && me.airDashed)) {
         dashWant = 0; me.dashT = CFG.DASH_TIME; me.dashCd = CFG.DASH_COOLDOWN;
+        if (air) { me.airDashed = true; me.vy *= CFG.AIR_DASH_VY; }   // the one air dash of this airtime
         if (moving) { dashX = wx; dashZ = wz; } else { dashX = -s; dashZ = -c; }
         game.emit('dash', { who: me });
       }
@@ -238,20 +263,20 @@ export function createController(game) {
       }
       if (left > 0) {
         const tx = wx * (moving ? CFG.WALK_SPEED : 0), tz = wz * (moving ? CFG.WALK_SPEED : 0);
-        const ex = tx - vx, ez = tz - vz, e = Math.hypot(ex, ez), maxDv = (moving ? TUNE.ACCEL : TUNE.DECEL) * left;
+        const ex = tx - vx, ez = tz - vz, e = Math.hypot(ex, ez), maxDv = (moving ? TUNE.ACCEL * (air ? CFG.AIR_CONTROL : 1) : TUNE.DECEL * (air ? CFG.AIR_DRAG : 1)) * left;
         if (e <= maxDv) { vx = tx; vz = tz; } else { vx += ex / e * maxDv; vz += ez / e * maxDv; }
         stepX += vx * left; stepZ += vz * left;
       }
     } else { // look-only: stop where you stand
       me.dashT = 0; dashWant = 0;
-      const sp = Math.hypot(vx, vz), drop = TUNE.DECEL * 2 * dt;
+      const sp = Math.hypot(vx, vz), drop = TUNE.DECEL * (air ? CFG.AIR_DRAG : 2) * dt;
       if (sp <= drop) { vx = vz = 0; } else { vx -= vx / sp * drop; vz -= vz / sp * drop; }
       stepX = vx * dt; stepZ = vz * dt;
     }
     dashWant = Math.max(0, dashWant - dt);
 
     const px = me.pos.x, pz = me.pos.z;
-    moveCylinder(game.world.colliders, me.pos, stepX, stepZ);
+    moveCylinder(colliders, me.pos, stepX, stepZ);
     if (dt > 1e-5) {
       // What actually happened this frame, so the walk animation and the network see sliding / being blocked.
       const ax = (me.pos.x - px) / dt, az = (me.pos.z - pz) / dt;

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Dustdraw</title>
-<meta name="description" content="Dustdraw: a one-on-one cowboy pistol duel in the browser. Two pistols, one street, first to five rounds.">
+<meta name="description" content="Dustdraw: a one-on-one cowboy duel in the browser. One street, a ladder of six guns: every kill hands you a harder one.">
 <meta name="theme-color" content="#26180e">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2326180e'/%3E%3Cpath d='M16 4l3.5 8 8.5.8-6.4 5.7 1.9 8.5L16 22.6 8.5 27l1.9-8.5L4 12.8l8.5-.8z' fill='%23e3b24a'/%3E%3Ccircle cx='16' cy='16' r='2.6' fill='%2326180e'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
@@ -24,6 +24,7 @@
     <circle class="track" cx="22" cy="22" r="17"></circle>
     <circle class="fill" id="ring-fill" cx="22" cy="22" r="17" transform="rotate(-90 22 22)"></circle>
   </svg>
+  <div id="spread" aria-hidden="true"></div>
   <div id="blocked" aria-hidden="true"><i></i><i></i></div>
   <div id="hitmark" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
   <div id="hurt" aria-hidden="true"></div>
@@ -32,14 +33,17 @@
     <div class="side me"><span class="name" id="sb-me"></span><span class="pips" id="pips-me"></span></div>
     <div class="mid" id="sb-round"></div>
     <div class="side foe"><span class="pips" id="pips-foe"></span><span class="name" id="sb-foe"></span></div>
+    <div class="gun me" id="gun-me"></div><div class="gun mid">guns</div><div class="gun foe" id="gun-foe"></div>
   </div>
+  <div id="promo" aria-live="polite"><div id="promo-top">New gun</div><div id="promo-name"></div><div id="promo-rung"></div><div id="promo-sub"></div></div>
 
   <div id="banner"><div id="banner-main"></div><div id="banner-sub"></div></div>
   <div id="watching" class="hidden"></div>
 
   <div id="vitals">
+    <div class="row"><span class="label">Gun</span><span id="gun-name"></span><span class="key" id="gun-rung"></span></div>
     <div class="row"><span class="label">Health</span><span class="hp" id="hp"></span></div>
-    <div class="row"><span class="label">Dash</span><span class="bar"><i id="dash-fill"></i></span><span class="key" id="dash-key">Space</span></div>
+    <div class="row"><span class="label">Dash</span><span class="bar"><i id="dash-fill"></i></span><span class="key" id="dash-key">Shift</span></div>
   </div>
 
   <div id="talk">
@@ -58,7 +62,7 @@
         <input type="range" id="vol" min="0" max="1" step="0.05" value="0.7"></label>
       <label class="check" id="mute-row"><input type="checkbox" id="mute"> Mute sound</label>
       <button type="button" id="pause-leave" class="danger">Leave the match</button>
-      <p class="keys">WASD move · mouse look · click shoot · Space dash · Q other shoulder and gun hand · Enter chat<br>A red cross on the dot: that shot is blocked</p>
+      <p class="keys">WASD move · mouse look · click shoot · Space jump · Shift dash (also once in the air) · Q other shoulder and gun hand · Enter chat<br>A red cross on the dot: that shot is blocked · A ring round the dot: the shot can land anywhere inside it</p>
     </div>
   </div>
 
@@ -81,7 +85,7 @@
   <div class="panel">
     <header>
       <h1>Dustdraw</h1>
-      <p class="tag">Two pistols, one street. First to five rounds.</p>
+      <p class="tag">One street, six guns. Every kill hands you a harder one.</p>
     </header>
     <div class="cols">
       <section class="col">
@@ -101,10 +105,11 @@
         </div>
         <h3>How to play</h3>
         <ul class="controls">
-          <li><b>W A S D</b> move</li><li><b>Mouse</b> look</li><li><b>Click</b> shoot</li><li><b>Space</b> dash</li>
+          <li><b>W A S D</b> move</li><li><b>Mouse</b> look</li><li><b>Click</b> shoot</li><li><b>Space</b> jump</li><li><b>Shift</b> dash</li>
           <li><b>Q</b> other shoulder</li><li><b>Enter</b> chat</li><li><b>Esc</b> menu</li>
         </ul>
-        <p class="dim small">Two hits take a round. The pistol is slow to ready, so make each shot count.</p>
+        <p class="dim small">Two hits take a round, and the winner starts the next one with the next gun on the ladder. Each is harder to use than the last; a kill with the sixth wins the match. No gun has sights: every shot is from the hip, at the dot.</p>
+        <p class="dim small">The first three guns shoot true on the move and in the air. From the fourth on, stand still to shoot: a <b>ring</b> round the dot shows how far the shot may stray, and closes when you stop. The dash also works once in the air.</p>
         <p class="dim small"><b>Q</b> swaps your shoulder and gun hand, to peek round either side of cover. A <span class="redx">red cross</span> on the dot means that shot is blocked.</p>
       </section>
       <section class="col" id="hub">

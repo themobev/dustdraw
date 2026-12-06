@@ -1,15 +1,31 @@
-// The pistol: one heavy revolver, hip-fire only. Firing, bullets in flight, tracers, muzzle flash, impacts.
+// The guns: every gun on the ladder (guns.js) is fired from here, hip-fire only, one shot per trigger pull.
+// Firing, bullets in flight, tracers, muzzle flash, impacts. (The file keeps its old name: it began as one pistol.)
 // Contract: createPistol(game) -> {
-//   fire(shooter, aim) -> shot | null   // aim = { origin:Vector3, dir:Vector3 } (controller.aimRay(), or a bot's eye ray).
-//                                       // null while cooling down. shot = { o:[x,y,z], d:[x,y,z] } (wire format)
-//   spawnRemote(shot, shooter)          // the opponent's (or bot's) shot arriving. Returns false if the input was rejected.
-//   update(dt)                          // flies bullets; calls onHit when one reaches a player who is `authoritative`
-//   onHit: (victim, info) => void       // set by main.js. info = { point:Vector3, dir:Vector3 }
-//   clear()                             // remove all bullets (round end); short effects are allowed to finish
+//   fire(shooter, aim) -> shot | null   // aim = { origin:Vector3, dir:Vector3 } (controller.aim, or a bot's eye ray).
+//                                       // Fires shooter's gun (GUNS[shooter.gun]). null while cooling down, and
+//                                       // null for a gun with an ignition delay: its shot leaves `delay` seconds
+//                                       // later, along the aim as it is THEN (so pass live vectors, not copies).
+//                                       // shot = { o:[x,y,z], d:[x,y,z], w: gun index } (wire format). d is the
+//                                       // direction the bullet really takes: the shooter's moving spread is already
+//                                       // in it, so every browser that is sent the shot draws the same bullet.
+//   onShot: (shooter, shot) => void     // set by main.js; called whenever a shot from fire() actually leaves the gun
+//   onFuse: (shooter) => void           // set by main.js; called when the trigger of a delayed gun is pulled
+//   spawnRemote(shot, shooter)          // the opponent's shot arriving. Flies as shooter's gun (speed, drop, range).
+//                                       // Returns false if the input was rejected.
+//   remoteFuse(shooter)                 // the opponent pulled the trigger of a delayed gun (sound only)
+//   update(dt)                          // flies bullets; calls onHit when one reaches a player who is `authoritative`;
+//                                       // also keeps each player's p.spread up to date (guns.js stepSpread)
+//   onHit: (victim, info) => void       // set by main.js. info = { point:Vector3, dir:Vector3, damage }
+//   clear()                             // remove all bullets and pending delayed shots (round end)
 // }
-// Optional extras: bulletCount() -> bullets in flight; solve(shooter, aim) -> shot without firing (for tests / a bot
-// that wants to know where its shot would go); blocked(shooter, aim) -> true when that shot would stop well short of
-// what the dot is on (allocation-light, for the HUD cue); TUNE is exported.
+// Optional extras: bulletCount() -> bullets in flight; solve(shooter, aim) -> shot without firing or spread (for
+// tests / a bot that wants to know where its shot would go); blocked(shooter, aim) -> true when that shot would stop
+// well short of what the dot is on (allocation-light, for the HUD cue); fusing(shooter) -> a delayed shot is pending;
+// debugBullets() -> snapshot of the bullets in flight (tests); TUNE is exported.
+//
+// Ballistics: a bullet is a point that leaves at gun.speed along the shot direction and falls at gun.drop m/s^2.
+// Its place is worked out from the time since it left (not accumulated frame by frame), so two browsers running
+// at different frame rates trace the same curve. It stops at whatever it meets, or after gun.range metres.
 //
 // How a shot is worked out (see solveShot): the centre dot is the truth. The aim ray is cast against the world and
 // the other player, ignoring everything nearer than the shooter, to find the point under the dot. The bullet then
@@ -20,6 +36,7 @@
 import * as THREE from 'three';
 import { CFG } from './config.js';
 import { raycast, rayHitsPlayer, sweepBox, makeHit } from './physics.js';
+import { GUNS, gunOf, stepSpread } from './guns.js';
 
 export const TUNE = {
   // --- peeking (see solveShot step 4) ---
@@ -39,11 +56,9 @@ export const TUNE = {
   MUZZLE_MAX_REACH: 2.0,  // m: a muzzle further than this from the chest is treated as bogus and rebuilt from the aim
   // --- tracer ---
   MAX_BULLETS: 8,
-  TRACER_LEN: 9,          // m: bright head plus fading trail
-  TRACER_WIDTH: 0.05,     // m at close range
   TRACER_WIDEN: 0.003,    // extra width per metre from the camera so distant shots stay visible
   TRACER_FADE: 0.16,      // s: how long the trail lingers after the bullet stops
-  TRACER_COLOR: 0xffd27a,
+                          //    (colour, width and length are per gun: guns.js `tracer`)
   PEEK_TRACER_SKIP: 1.6,  // m: a sight-line (peek) shot starts beside the shooter's shoulder, not at the gun. Its trail is
                           //    drawn only from this far along, so it is seen leaving past the cover rather than
                           //    appearing next to the head (the path itself is untouched; 0 draws all of it)
@@ -54,8 +69,8 @@ export const TUNE = {
   FLASH_LIGHT_TIME: 0.09, // s
   FLASH_LIGHT_RANGE: 10,  // m
   // --- feel ---
-  SHAKE_FIRE: 0.5,        // passed to controller.shake() for the local shooter
-  SHAKE_NEAR: 0.3,        // ... and when the opponent's bullet passes close
+  SHAKE_NEAR: 0.3,        // passed to controller.shake() when the opponent's bullet passes close
+                          //    (the shake of my own shot is per gun: guns.js `shake`)
   NEAR_MISS_DIST: 1.4,    // m from my chest
   DRYFIRE_CLICK: true,    // soft click when the trigger is pressed (not held) during the cooldown
   // --- pools ---
@@ -214,9 +229,9 @@ export function createPistol(game) {
   })();
   const bullets = [];
   for (let i = 0; i < TUNE.MAX_BULLETS; i++) {
-    const mat = new THREE.MeshBasicMaterial({ color: TUNE.TRACER_COLOR, vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: false });
+    const mat = new THREE.MeshBasicMaterial({ color: GUNS[0].tracer.color, vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: false });
     const mesh = new THREE.Mesh(tracerGeo, mat); mesh.visible = false; mesh.frustumCulled = false; mesh.renderOrder = 4; scene.add(mesh);
-    bullets.push({ state: 0 /* 0 free, 1 flying, 2 fading */, pos: new THREE.Vector3(), dir: new THREE.Vector3(), owner: null, left: 0, travel: 0, tail: 0, fade: 0, whizzed: false, born: 0, mesh, mat });
+    bullets.push({ state: 0 /* 0 free, 1 flying, 2 fading */, pos: new THREE.Vector3(), dir: new THREE.Vector3(), org: new THREE.Vector3(), vel: new THREE.Vector3(), t: 0, gun: GUNS[0], owner: null, left: 0, travel: 0, tail: 0, fade: 0, whizzed: false, born: 0, mesh, mat });
   }
 
   // ------------------------------------------------------------------ muzzle flash
@@ -240,16 +255,16 @@ export function createPistol(game) {
   for (let i = 0; i < 3; i++) {
     const mat = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: false });
     const mesh = new THREE.Mesh(flashGeo, mat); mesh.visible = false; mesh.frustumCulled = false; mesh.renderOrder = 6; scene.add(mesh);
-    flashes.push({ t: 1, mesh, mat });
+    flashes.push({ t: 1, k: 1, mesh, mat });
   }
   let flashNext = 0;
   // One light, always in the scene (adding lights later would recompile every material mid-game).
   const light = new THREE.PointLight(0xffc27a, 0, TUNE.FLASH_LIGHT_RANGE, 2); light.position.set(0, -50, 0); scene.add(light);
   let lightT = 1;
 
-  function muzzleFx(o, d) {
+  function muzzleFx(o, d, k) {
     const f = flashes[flashNext]; flashNext = (flashNext + 1) % flashes.length;
-    f.t = 0; f.mesh.visible = true; f.mesh.position.copy(o);
+    f.t = 0; f.k = k; f.mesh.visible = true; f.mesh.position.copy(o);
     f.mesh.quaternion.setFromUnitVectors(Z, d).multiply(qRoll.setFromAxisAngle(Z, Math.random() * 6.283));
     light.position.copy(o).addScaledVector(d, 0.3); light.intensity = TUNE.FLASH_LIGHT; lightT = 0;
     vP.copy(o).addScaledVector(d, 0.12);
@@ -261,7 +276,7 @@ export function createPistol(game) {
       if (!f.mesh.visible) continue;
       f.t += dt / TUNE.FLASH_TIME;
       if (f.t >= 1) { f.mesh.visible = false; continue; }
-      f.mesh.scale.setScalar(TUNE.FLASH_SIZE * (0.75 + 0.6 * f.t)); f.mat.opacity = 1 - f.t * f.t;
+      f.mesh.scale.setScalar(TUNE.FLASH_SIZE * f.k * (0.75 + 0.6 * f.t)); f.mat.opacity = 1 - f.t * f.t;
     }
     if (lightT < 1) { lightT = Math.min(1, lightT + dt / TUNE.FLASH_LIGHT_TIME); light.intensity = TUNE.FLASH_LIGHT * (1 - lightT) * (1 - lightT); }
   }
@@ -412,28 +427,37 @@ export function createPistol(game) {
 
   // ------------------------------------------------------------------ bullets
   function stopBullet(b) { b.state = 2; b.fade = 0; }
-  function launch(o, d, owner) {
+  function launch(o, d, owner, gun) {
     let b = null, oldest = bullets[0];
     for (const x of bullets) { if (x.state === 0) { b = x; break; } if (x.born < oldest.born) oldest = x; }
     if (!b) b = oldest;
-    b.state = 1; b.pos.copy(o); b.dir.copy(d); b.owner = owner; b.left = CFG.BULLET_RANGE; b.travel = 0; b.tail = 0; b.fade = 0;
-    b.whizzed = false; b.born = game.time; b.mat.opacity = 1; b.mesh.visible = false;
+    b.state = 1; b.pos.copy(o); b.dir.copy(d); b.org.copy(o); b.vel.copy(d).multiplyScalar(gun.speed); b.t = 0; b.gun = gun;
+    b.owner = owner; b.left = gun.range; b.travel = 0; b.tail = 0; b.fade = 0;
+    b.whizzed = false; b.born = game.time; b.mat.opacity = 1; b.mat.color.setHex(gun.tracer.color); b.mesh.visible = false;
     b.mesh.quaternion.setFromUnitVectors(Z, d);
     const mz = owner && owner.muzzle;
     if (mz && Number.isFinite(mz.x + mz.y + mz.z) && mz.distanceToSquared(o) > 0.0625 && mz.distanceToSquared(o) < 2.25) b.tail = TUNE.PEEK_TRACER_SKIP; // not from the gun: a peek shot
     // The flash belongs at the gun. A peek shot starts on the sight line beside the shoulder instead, so show the
     // flash at the barrel all the same (unless the barrel is buried in the cover being peeked round).
     const m = owner && owner.muzzle;
-    muzzleFx(m && Number.isFinite(m.x + m.y + m.z) && m.distanceToSquared(o) < 2.25 && !solidAt(m) ? m : o, d);
-    if (owner === game.me) { game.sfx('shot'); shake(TUNE.SHAKE_FIRE); } else game.sfx('shot', { pos: o });
+    muzzleFx(m && Number.isFinite(m.x + m.y + m.z) && m.distanceToSquared(o) < 2.25 && !solidAt(m) ? m : o, d, gun.flash);
+    if (owner === game.me) { sndMe.gun = gun; game.sfx('shot', sndMe); shake(gun.shake); } else { sndAt.gun = gun; sndAt.pos = o; game.sfx('shot', sndAt); }
     // An origin already inside something solid (only possible from bad remote data): it stops where it is.
     const c = solidAt(o);
     if (c) { impactFx(o, vN.copy(d).negate(), d, c.tag); stopBullet(b); }
   }
+  const sndMe = { gun: GUNS[0] }, sndAt = { gun: GUNS[0], pos: null };   // reused option objects for game.sfx
   function shake(a) { const c = game.controller; if (c && c.shake) c.shake(a); }
 
   function flyBullet(b, dt) {
-    const step = Math.min(b.left, CFG.BULLET_SPEED * dt);
+    // Where the bullet is `dt` later on its curve, and the straight piece from here to there.
+    const t1 = b.t + dt;
+    vN.set(b.org.x + b.vel.x * t1, b.org.y + b.vel.y * t1 - 0.5 * b.gun.drop * t1 * t1, b.org.z + b.vel.z * t1).sub(b.pos);
+    const seg = vN.length(); b.t = t1;
+    if (seg < 1e-9) return;
+    b.dir.copy(vN).multiplyScalar(1 / seg);
+    if (b.gun.drop > 0) b.mesh.quaternion.setFromUnitVectors(Z, b.dir);
+    const step = Math.min(b.left, seg);
     // Swept test over the whole step, so nothing thin can be skipped however long the frame was.
     const w = raycast(colliders(), b.pos, b.dir, step, hitC);
     let t = w ? w.t : step, victim = null;
@@ -452,14 +476,37 @@ export function createPistol(game) {
     b.pos.addScaledVector(b.dir, t); b.travel += t; b.left -= step;
     if (victim) {
       stopBullet(b);
-      if (victim.authoritative) { if (api.onHit) api.onHit(victim, { point: b.pos.clone(), dir: b.dir.clone() }); }
+      if (victim.authoritative) { if (api.onHit) api.onHit(victim, { point: b.pos.clone(), dir: b.dir.clone(), damage: b.gun.damage || 1 }); }
       else neutralStopFx(b.pos, b.dir);
     } else if (w) { impactFx(w.point, w.normal, b.dir, w.collider.tag); stopBullet(b); }
-    else if (b.left <= 1e-6) stopBullet(b);
+    else if (b.left <= 1e-6) { // out of range: it dies in the air, with a wisp so a short-ranged gun's limit can be seen
+      stopBullet(b);
+      if (b.gun.range < 60) burst(3, SHAPE_PUFF, b.pos, -b.dir.x, 0.2, -b.dir.z, 0.2, 0.8, 0.6, 0.25, 0.5, 0.06, 0.1, 2.4, PAL.smoke, 0.3, 0, 3);
+    }
   }
+
+  // The shot leaves the gun: solve it, throw it off by the shooter's current spread, launch it, tell main.js.
+  function discharge(shooter, aim, gun) {
+    shooter.shotAt = game.time;
+    solveShot(shooter, aim);
+    const sp = gun.spread ? shooter.spread : 0;
+    if (sp > 1e-5) { // a random direction inside a cone of half-angle sp (even over its cross-section)
+      const r = Math.tan(sp * Math.sqrt(Math.random())), a = Math.random() * 6.2832;
+      vE.set(-vD.z, 0, vD.x); if (vE.lengthSq() < 1e-8) vE.set(1, 0, 0); vE.normalize(); vQ.crossVectors(vD, vE);
+      vD.addScaledVector(vE, r * Math.cos(a)).addScaledVector(vQ, r * Math.sin(a)).normalize();
+    }
+    const shot = { o: [vO.x, vO.y, vO.z], d: [vD.x, vD.y, vD.z], w: GUNS.indexOf(gun) };
+    launch(vO, vD, shooter, gun);
+    if (api.onShot) api.onShot(shooter, shot);
+    return shot;
+  }
+  // Delayed guns: at most one pending shot per player.
+  const fuses = [{ who: null, at: 0, aim: null }, { who: null, at: 0, aim: null }];
+  const sndFuse = { pos: null };
 
   const api = {
     onHit: null,
+    onShot: null, onFuse: null,
     fire(shooter, aim) {
       if (!shooter || !aim || !aim.origin || !aim.dir) return null;
       if (game.time < shooter.nextFireAt) {
@@ -470,11 +517,16 @@ export function createPistol(game) {
         return null;
       }
       if (shooter === game.me) lastPull = game.time;
-      shooter.nextFireAt = game.time + CFG.FIRE_COOLDOWN; shooter.shotAt = game.time;
-      solveShot(shooter, aim);
-      const shot = { o: [vO.x, vO.y, vO.z], d: [vD.x, vD.y, vD.z] };
-      launch(vO, vD, shooter);
-      return shot;
+      const gun = gunOf(shooter);
+      if (gun.delay > 0) { // the hammer falls now; the shot leaves a moment later (see update)
+        shooter.nextFireAt = game.time + gun.delay + gun.cooldown; shooter.fuseAt = game.time;
+        const f = fuses[shooter === game.me ? 0 : 1]; f.who = shooter; f.at = game.time + gun.delay; f.aim = aim;
+        if (shooter === game.me) game.sfx('fuse'); else { sndFuse.pos = shooter.pos; game.sfx('fuse', sndFuse); }
+        if (api.onFuse) api.onFuse(shooter);
+        return null;
+      }
+      shooter.nextFireAt = game.time + gun.cooldown;
+      return discharge(shooter, aim, gun);
     },
     spawnRemote(shot, shooter) {
       if (!shot || !finite3(shot.o) || !finite3(shot.d)) return false;
@@ -483,14 +535,21 @@ export function createPistol(game) {
       if (!(l > 1e-6) || !(l < 1e6) || Math.abs(vO.x) > 1e4 || Math.abs(vO.y) > 1e4 || Math.abs(vO.z) > 1e4) return false;
       vD.multiplyScalar(1 / l);
       if (shooter) shooter.shotAt = game.time;
-      launch(vO, vD, shooter || null);
+      launch(vO, vD, shooter || null, shooter ? gunOf(shooter) : GUNS[0]);
       return true;
     },
+    remoteFuse(shooter) { if (!shooter) return; shooter.fuseAt = game.time; sndFuse.pos = shooter.pos; game.sfx('fuse', sndFuse); },
     update(dt) {
       const cam = game.camera.position;
+      for (let i = 0; i < players.length; i++) stepSpread(players[i], dt, CFG.WALK_SPEED);
+      for (let i = 0; i < fuses.length; i++) { // delayed shots whose time has come
+        const f = fuses[i]; if (!f.who || game.time < f.at) continue;
+        const who = f.who, aim = f.aim; f.who = null; f.aim = null;
+        if (who.alive !== false) discharge(who, aim, gunOf(who));
+      }
       for (let i = 0; i < bullets.length; i++) {
         const b = bullets[i]; if (b.state === 0) continue;
-        if (b.state === 1) { flyBullet(b, dt); b.tail = Math.max(b.tail, b.travel - TUNE.TRACER_LEN); }
+        if (b.state === 1) { flyBullet(b, dt); b.tail = Math.max(b.tail, b.travel - b.gun.tracer.len); }
         else { // stopped: the trail catches up with the head and fades out
           b.fade += dt / TUNE.TRACER_FADE; b.tail += (b.travel - b.tail) * Math.min(1, dt * 10);
           if (b.fade >= 1) { b.state = 0; b.mesh.visible = false; b.owner = null; continue; }
@@ -498,16 +557,18 @@ export function createPistol(game) {
         }
         const len = b.travel - b.tail;
         if (len < 0.02) { b.mesh.visible = false; continue; }
-        const w = TUNE.TRACER_WIDTH + TUNE.TRACER_WIDEN * cam.distanceTo(b.pos);
+        const w = b.gun.tracer.width + TUNE.TRACER_WIDEN * cam.distanceTo(b.pos);
         b.mesh.visible = true; b.mesh.position.copy(b.pos); b.mesh.scale.set(w, w, len);
       }
       updateFlashes(dt);
       updateParticles(dt);
     },
-    clear() { for (const b of bullets) if (b.state === 1) stopBullet(b); },
+    clear() { for (const b of bullets) if (b.state === 1) stopBullet(b); for (const f of fuses) { f.who = null; f.aim = null; } },
     // ---- optional extras ----
     bulletCount() { let n = 0; for (const b of bullets) if (b.state === 1) n++; return n; },
     solve(shooter, aim) { solveShot(shooter, aim); return { o: [vO.x, vO.y, vO.z], d: [vD.x, vD.y, vD.z] }; },
+    fusing(shooter) { for (const f of fuses) if (f.who === shooter) return true; return false; },
+    debugBullets() { return bullets.filter((b) => b.state === 1).map((b) => ({ pos: b.pos.toArray(), dir: b.dir.toArray(), org: b.org.toArray(), vel: b.vel.toArray(), t: b.t, travel: b.travel, gun: GUNS.indexOf(b.gun), mine: b.owner === game.me })); },
     blocked(shooter, aim) { return !!(shooter && aim && aim.origin && aim.dir) && shotBlocked(shooter, aim); },
     TUNE,
   };

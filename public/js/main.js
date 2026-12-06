@@ -12,6 +12,7 @@ import { createMatch } from './match.js';
 import { createLobby } from './lobby.js';
 import { createHud } from './hud.js';
 import { createBot } from './bot.js';
+import { gunOf } from './guns.js';
 
 const TUNE = {
   STEP_EVERY: 2.1,        // metres of travel between footfall sounds
@@ -48,7 +49,8 @@ const game = {
   me: makePlayer('me'), foe: makePlayer('foe'),
   bot: null,          // set to { update(dt) } while playing the practice bot
   // Events: shot {who, shot} | hit {victim, info} | countdown {round} | roundStart {round} |
-  //   roundEnd {winner, loser, draw, round} | matchEnd {won} | dash {who} | chat {who, text}
+  //   roundEnd {winner, loser, draw, round} | matchEnd {won} | dash {who} | chat {who, text} |
+  //   jump {who} | land {who, speed} | promote {who, from, to}
   on(name, fn) { (handlers[name] || (handlers[name] = [])).push(fn); },
   // One listener failing must not stop the others (or whoever emitted the event) from doing their part.
   emit(name, data) { const list = handlers[name]; if (list) for (let i = 0; i < list.length; i++) { try { list[i](data || {}); } catch (e) { report(e); } } },
@@ -64,19 +66,28 @@ game.match = createMatch(game);
 game.hud = createHud(game);
 game.lobby = createLobby(game);
 game.pistol.onHit = (victim, info) => game.match.playerHit(victim, info);
+// A shot has left a gun (at once, or after its ignition delay): my own kicks the view and is sent to the opponent.
+game.pistol.onShot = (who, shot) => {
+  if (who === game.me) { const r = gunOf(who).recoil; game.controller.addRecoil(r[0], (Math.random() - 0.5) * 2 * r[1]); game.match.localShot(shot); }
+  game.emit('shot', { who, shot });
+};
+game.pistol.onFuse = (who) => { if (who === game.me) game.match.localFuse(); };
 const bot = createBot(game);
 game.startBot = () => { bot.start(); game.bot = bot; };   // called by match.js when a practice match begins
 game.stopBot = () => { game.bot = null; bot.stop(); };
 game.setBotLevel = (name) => bot.setLevel(name);          // 'easy' | 'normal' | 'hard'; returns the level now in force
 
-// Footsteps and dash sounds for both players (the local player's are centred, the opponent's are positioned).
-const feet = { me: { d: 0, x: 0, z: 0, dash: 0, opts: undefined }, foe: { d: 0, x: 0, z: 0, dash: 0, opts: { pos: game.foe.pos } } };
+// Footsteps, jump, landing and dash sounds for both players (the local player's are centred, the opponent's are positioned).
+const feet = { me: { d: 0, x: 0, z: 0, dash: 0, air: false, opts: undefined }, foe: { d: 0, x: 0, z: 0, dash: 0, air: false, opts: { pos: game.foe.pos } } };
 function footsteps(p) {
   const f = feet[p.id], moved = Math.hypot(p.pos.x - f.x, p.pos.z - f.z);
   f.x = p.pos.x; f.z = p.pos.z;
   if (p.dashT > 0 && f.dash <= 0 && p.alive) game.sfx('dash', f.opts);
   f.dash = p.dashT;
-  if (!p.alive || moved > 3 || p.dashT > 0) { f.d = 0; return; } // dead, teleported or mid-dash
+  const air = p.grounded === false;
+  if (air !== f.air && p.alive && moved <= 3) { if (!air) game.sfx('land', f.opts); else if (p.vy > 1) game.sfx('jump', f.opts); }
+  f.air = air;
+  if (!p.alive || moved > 3 || p.dashT > 0 || air) { f.d = 0; return; } // dead, teleported, mid-dash or off the ground
   f.d += moved;
   if (f.d >= TUNE.STEP_EVERY) { f.d = 0; game.sfx('step', f.opts); }
 }
@@ -95,14 +106,7 @@ window.addEventListener('resize', resize); resize();
 let staleTrigger = false;
 game.on('roundStart', () => { staleTrigger = !!game.controller.input.fire; });
 
-function tryFire() {
-  const { me, controller, pistol, match } = game;
-  const shot = pistol.fire(me, controller.aim || controller.aimRay());
-  if (!shot) return;
-  controller.addRecoil(CFG.RECOIL_PITCH, (Math.random() - 0.5) * 2 * CFG.RECOIL_YAW);
-  match.localShot(shot);
-  game.emit('shot', { who: me, shot });
-}
+function tryFire() { game.pistol.fire(game.me, game.controller.aim || game.controller.aimRay()); }   // (what follows a shot: pistol.onShot above)
 
 // ---- the frame, in stages. Each stage is guarded on its own: an error in one (say the HUD) is reported once
 // and the rest of the frame, and every later frame, still runs. ----

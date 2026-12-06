@@ -1,4 +1,9 @@
 // Collision primitives shared by movement, camera, bullets and the bot.
+// Players are upright cylinders with their feet at pos. A box relates to a cylinder in exactly one of three ways,
+// by height alone, so the horizontal and vertical tests can never disagree:
+//   its top is at or below the feet (+0.05 m of step)  -> something to stand on   (groundBelow)
+//   its underside is at or above the top of the head    -> a ceiling               (ceilingAbove)
+//   otherwise                                           -> a wall                  (resolveCylinder / moveCylinder)
 // A collider is an axis-aligned box: { min: Vector3, max: Vector3, tag: string, noBlock?: true, noRay?: true }
 //   noBlock: rays hit it but players walk over/through it (the ground, low boardwalks)
 //   noRay:   players are blocked but rays pass (invisible map boundary)
@@ -111,6 +116,61 @@ export function moveCylinder(colliders, pos, dx, dz, radius = CFG.PLAYER_RADIUS,
     if (mx * mx + mz * mz > step * step * 6.25 || cylinderOverlaps(colliders, pos, radius, height)) { pos.x = px; pos.z = pz; break; }
   }
   return pos;
+}
+
+// The height the cylinder at pos stands on or would land on: the top of the highest blocking box under its
+// footprint whose top is no higher than the feet plus `step`; 0 (the dirt) when there is none. The footprint is a
+// centimetre smaller than the body, so a wall the cylinder is merely touching never counts as a ledge, and at the
+// moment support is lost at an edge the body is already clear of the box's side (no sideways pop).
+export function groundBelow(colliders, pos, radius = CFG.PLAYER_RADIUS, step = 0.05) {
+  const r = radius - 0.01, rr = r * r, top = pos.y + step;
+  let g = 0;
+  for (let i = 0; i < colliders.length; i++) {
+    const c = colliders[i];
+    if (c.noBlock || c.max.y <= g || c.max.y > top) continue;
+    const dx = pos.x - Math.max(c.min.x, Math.min(pos.x, c.max.x)), dz = pos.z - Math.max(c.min.z, Math.min(pos.z, c.max.z));
+    if (dx * dx + dz * dz < rr) g = c.max.y;
+  }
+  return g;
+}
+
+// The underside of the lowest box over the cylinder's head (lintels, the roof slab), or Infinity.
+export function ceilingAbove(colliders, pos, radius = CFG.PLAYER_RADIUS, height = CFG.PLAYER_HEIGHT) {
+  const r = radius - 0.01, rr = r * r, head = pos.y + height - 1e-3;
+  let best = Infinity;
+  for (let i = 0; i < colliders.length; i++) {
+    const c = colliders[i];
+    if (c.noBlock || c.noRay || c.min.y < head || c.min.y >= best) continue;
+    const dx = pos.x - Math.max(c.min.x, Math.min(pos.x, c.max.x)), dz = pos.z - Math.max(c.min.z, Math.min(pos.z, c.max.z));
+    if (dx * dx + dz * dz < rr) best = c.min.y;
+  }
+  return best;
+}
+
+// One step of vertical motion for a player-like object { pos, vy, grounded }: stands, walks off edges, rises under
+// `gravity` until a ceiling stops it, falls and lands on the ground or on top of a box. Mutates p. Returns the
+// speed (m/s, > 0) it landed with on the step it lands, otherwise 0. Call it before the horizontal move of the
+// same frame. To jump, set p.vy > 0 and p.grounded = false first.
+export function stepVertical(colliders, p, dt, gravity = CFG.GRAVITY, radius = CFG.PLAYER_RADIUS, height = CFG.PLAYER_HEIGHT) {
+  const pos = p.pos;
+  if (p.grounded) {
+    const g = groundBelow(colliders, pos, radius);
+    if (pos.y - g <= 0.02) { pos.y = g; p.vy = 0; return 0; }
+    p.grounded = false; p.vy = 0;                       // walked off an edge
+  }
+  const v0 = p.vy, v1 = v0 - gravity * dt;
+  let y = pos.y + (v0 + v1) * 0.5 * dt;
+  p.vy = v1;
+  if (y > pos.y) {
+    const c = ceilingAbove(colliders, pos, radius, height);
+    if (y + height > c) { y = Math.max(pos.y, c - height - 1e-4); if (p.vy > 0) p.vy = 0; }   // bumped the head
+  }
+  if (p.vy <= 0) {
+    const g = groundBelow(colliders, pos, radius);
+    if (y <= g) { const speed = -v1; pos.y = g; p.vy = 0; p.grounded = true; return speed > 1e-3 ? speed : 1e-3; }
+  }
+  pos.y = y;
+  return 0;
 }
 
 // Sweep an axis-aligned cube of half-size `half`, centred on o, along unit d for up to maxDist. Returns how far it

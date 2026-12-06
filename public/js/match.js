@@ -1,4 +1,12 @@
-// Match flow for Dustdraw: rounds, scoring, and everything exchanged with the opponent.
+// Match flow for Dustdraw: rounds, the gun ladder, and everything exchanged with the opponent.
+//
+// The gun ladder (the table is guns.js). A round is still: a kill, CFG.END_SECONDS in which the loser watches the
+// winner's emote, then both reset. What a kill earns is the next gun: both players start on GUNS[0]; the winner of
+// a round holds the next row from the next round on, the loser keeps theirs; a kill with the last row wins the
+// match. A draw (both down) is replayed and promotes nobody. So score.me is at once "rounds I have won" and "the
+// row of my gun", and the match is over when a score reaches GUNS.length. Because both browsers already agree on
+// the score (see below), they agree on both guns without sending anything more; the state message carries the
+// sender's gun all the same (`gn`) so a disagreement would be visible (m.peerGun), and a rematch starts both at 0.
 // Contract: createMatch(game) -> {
 //   start(opts), stop()
 //   update(dt)
@@ -14,10 +22,13 @@
 //              { mode: 'net', link, api, room, role, name, peerName, pub }  link comes from net.js
 //
 // Optional extras beyond the contract (used by hud.js, lobby.js and the tests):
+//   ladder (number of guns = kills needed), peerGun (the gun row the opponent last said they hold, or null),
+//   localFuse() (I pulled the trigger of a delayed gun; tells the opponent so they hear it),
 //   botLevel (the practice bot's difficulty in this match, or null), round, mode, outcome ('me'|'foe'|'draw'|null for the current round), result ({won, forfeit, why}|null),
 //   rematch {mine, theirs, possible}, peerGone, typing (set by the HUD while the chat box is open),
 //   countdownLeft(), protectLeft(), say(text), askRematch(), leave(), link (the current link or null)
-// Extra events: countdown {round}, chat {who, text}; roundEnd also carries {draw, round}; hit carries {info}.
+// Extra events: countdown {round}, chat {who, text}; roundEnd also carries {draw, round}; hit carries {info};
+//   promote {who, from, to} when a player starts a round on a higher gun than the round before.
 //
 // How a round is decided (same as the older 2D duel): the VICTIM decides. Bullets fly in both
 // browsers, but only the browser of the player being shot at says "that hit me". It tells the
@@ -35,6 +46,7 @@
 import { CFG } from './config.js';
 import { placeAtSpawn } from './state.js';
 import { settings, cleanName, UUID_RE, BOT_LEVELS } from './settings.js';
+import { GUNS, gunOf } from './guns.js';
 
 export const TUNE = {
   INTERP_MS: 100,        // the opponent is drawn this far in the past, between two received updates
@@ -44,7 +56,7 @@ export const TUNE = {
   STALL_MS: 2000,        // if our own timers stalled this long (sleep, debugger) do not blame the opponent
   BYE_FLUSH_MS: 300,     // time given to the goodbye message before the connection is closed
   MAX_CHAT: 100,
-  MIN_SHOT_GAP: 0.5,     // fraction of CFG.FIRE_COOLDOWN; opponent shots arriving faster are dropped
+  MIN_SHOT_GAP: 0.5,     // fraction of the opponent's gun's cooldown; shots of theirs arriving faster are dropped
   BUFFER_MAX: 40,
   RESULT_RETRY_MS: 2500,
   EMOTE_DELAY_MS: 550,   // the winner's emote (and the camera swinging round to show it) starts this long after the
@@ -82,7 +94,8 @@ export function createMatch(game) {
   // ---- rounds ----
   function newMatch() {
     g++;
-    m.score.me = m.score.foe = 0; m.round = 0; m.result = null; m.outcome = null;
+    m.score.me = m.score.foe = 0; m.round = 0; m.result = null; m.outcome = null; m.peerGun = null;
+    me.gun = foe.gun = 0;                              // every match, and every rematch, starts at the bottom of the ladder
     m.rematch.mine = m.rematch.theirs = false; m.rematch.possible = false;
     if (m.mode === 'bot') { stopBot(); botOn = true; if (game.startBot) game.startBot(); }
     else if (g > 1) { room = null; reported = false; if (role === 'offer') freshRoom(); }
@@ -92,11 +105,16 @@ export function createMatch(game) {
   function beginRound() {
     m.round++; iDied = foeDied = false; m.outcome = null; emoteWho = null;
     base = { me: m.score.me, foe: m.score.foe };
+    // The ladder: each player's gun is the row of the rounds they have won.
+    const top = GUNS.length - 1, gm = Math.min(m.score.me, top), gf = Math.min(m.score.foe, top), wasM = me.gun, wasF = foe.gun;
+    me.gun = gm; foe.gun = gf;
     placeAtSpawn(me, game.world.spawns[me.side]); placeAtSpawn(foe, game.world.spawns[foe.side]);
     me.nextFireAt = foe.nextFireAt = 0;
     game.pistol.clear(); buf.length = 0;
     m.phase = 'countdown'; until = now() + CFG.COUNTDOWN_SECONDS * 1000;
     game.emit('countdown', { round: m.round });
+    if (m.round > 1 && gm > wasM) game.emit('promote', { who: me, from: wasM, to: gm });
+    if (m.round > 1 && gf > wasF) game.emit('promote', { who: foe, from: wasF, to: gf });
     sendState(); // lets the opponent's browser snap us to our spawn straight away
   }
 
@@ -178,7 +196,7 @@ export function createMatch(game) {
     m.peerGone = true; m.rematch.possible = false; m.rematch.theirs = false;
     if (link) link.close();
     if (m.phase === 'over') return;
-    const W = CFG.ROUNDS_TO_WIN;
+    const W = GUNS.length;
     if (m.outcome && (m.score.me >= W || m.score.foe >= W)) finish(m.score.me >= W); // the match was already decided
     else finish(true, true, why);
   }
@@ -190,6 +208,8 @@ export function createMatch(game) {
       k: 's', g, r: m.round, p: [r3(me.pos.x), r3(me.pos.y), r3(me.pos.z)], y: r3(me.yaw), t: r3(me.pitch),
       h: me.hp, al: me.alive ? 1 : 0, em: me.emote ? 1 : 0, d: r3(Math.max(0, me.dashT)), v: [r3(me.moveX), r3(me.moveZ)],
       hd: me.hand === -1 ? -1 : 1,   // gun hand (a peer from before this field does not send it: taken as right)
+      // Height is p[1]. These three are optional for the receiver (a peer that does not send them is on the ground):
+      a: me.grounded ? 0 : 1, vy: r3(me.vy), gn: me.gun,
     });
   }
 
@@ -202,7 +222,9 @@ export function createMatch(game) {
       yaw: Math.atan2(Math.sin(s.y), Math.cos(s.y)), pitch: clamp(s.t, -1.6, 1.6),
       vx: Array.isArray(s.v) && fin(s.v[0]) ? clamp(s.v[0], -40, 40) : 0, vz: Array.isArray(s.v) && fin(s.v[1]) ? clamp(s.v[1], -40, 40) : 0,
       dash: fin(s.d) ? clamp(s.d, 0, 1) : 0, hand: s.hd === -1 ? -1 : 1,
+      air: s.a === 1, vy: fin(s.vy) ? clamp(s.vy, -60, 60) : 0,
     };
+    if (Number.isInteger(s.gn) && s.gn >= 0 && s.gn < GUNS.length) m.peerGun = s.gn;
     const last = buf[buf.length - 1];
     if (last && Math.hypot(e.x - last.x, e.y - last.y, e.z - last.z) > TUNE.SNAP_DIST) buf.length = 0; // teleport: do not slide
     buf.push(e); if (buf.length > TUNE.BUFFER_MAX) buf.shift();
@@ -217,13 +239,13 @@ export function createMatch(game) {
     const len = Math.hypot(s.d[0], s.d[1], s.d[2]);
     if (!(len > 1e-6) || !foe.alive) return;
     const t = now();
-    if (t - lastShotIn < CFG.FIRE_COOLDOWN * 1000 * TUNE.MIN_SHOT_GAP) return;
+    if (t - lastShotIn < gunOf(foe).cooldown * 1000 * TUNE.MIN_SHOT_GAP) return;
     lastShotIn = t;
     const b = game.world.bounds, pad = 2;
     game.pistol.spawnRemote({
       o: [clamp(s.o[0], b.minX - pad, b.maxX + pad), clamp(s.o[1], -1, 30), clamp(s.o[2], b.minZ - pad, b.maxZ + pad)],
       d: [s.d[0] / len, s.d[1] / len, s.d[2] / len],
-    }, foe);
+    }, foe);   // flies as foe.gun, the row both browsers derive from the score (the message's own `w` is not trusted)
   }
 
   function onMessage(msg) {
@@ -237,6 +259,7 @@ export function createMatch(game) {
       }
       case 's': onState(msg); break;
       case 'b': onShot(msg); break;
+      case 'fz': if (msg.g === g && msg.r === m.round && m.phase === 'play' && foe.alive && gunOf(foe).delay > 0) game.pistol.remoteFuse(foe); break;
       case 'hit':
         if (msg.g === g && msg.r === m.round && (m.phase === 'play' || m.phase === 'end') && fin(msg.h)) foeWasHit(clamp(Math.round(msg.h), 0, CFG.HITS_TO_KILL));
         break;
@@ -275,7 +298,7 @@ export function createMatch(game) {
       me.protectedUntil = foe.protectedUntil = game.time + CFG.SPAWN_PROTECT;
       game.emit('roundStart', { round: m.round }); game.sfx('roundstart');
     } else if (m.phase === 'end' && t >= until && m.outcome) {
-      const W = CFG.ROUNDS_TO_WIN;
+      const W = GUNS.length;   // a kill with the last gun on the ladder is the kill that takes the score to W
       if (m.score.me >= W || m.score.foe >= W) finish(m.score.me >= W); else beginRound();
     }
     if (m.mode === 'net' && !m.peerGone) {
@@ -308,10 +331,12 @@ export function createMatch(game) {
     const stale = rt - buf[buf.length - 1].t > TUNE.STALE_MS || !foe.alive;
     foe.moveX = stale ? 0 : s.vx; foe.moveZ = stale ? 0 : s.vz; foe.speed = Math.hypot(foe.moveX, foe.moveZ);
     foe.dashT = stale ? 0 : s.dash; foe.hand = s.hand;
+    foe.grounded = !s.air; foe.vy = s.air ? s.vy : 0;
   }
 
   const m = {
     phase: 'idle', score: { me: 0, foe: 0 },
+    get ladder() { return GUNS.length; }, peerGun: null,
     round: 0, mode: 'bot', botLevel: null, outcome: null, result: null, peerGone: false, typing: false,
     rematch: { mine: false, theirs: false, possible: false },
     get link() { return link; },
@@ -366,14 +391,16 @@ export function createMatch(game) {
 
     localShot(shot) {
       if (!link || m.phase !== 'play' || !shot || !vec3(shot.o) || !vec3(shot.d)) return;
-      send({ k: 'b', g, r: m.round, o: shot.o.map(r3), d: shot.d.map((v) => Math.round(v * 1e5) / 1e5) });
+      send({ k: 'b', g, r: m.round, o: shot.o.map(r3), d: shot.d.map((v) => Math.round(v * 1e5) / 1e5), w: me.gun });
     },
+    localFuse() { if (link && m.phase === 'play') send({ k: 'fz', g, r: m.round }); },
 
     playerHit(victim, info) {
       if (m.phase !== 'play' || now() < protectUntil) return;
       if (victim !== me && !(victim === foe && foe.authoritative)) return;
       if (!victim.alive) return;
-      victim.hp = Math.max(0, victim.hp - 1); victim.hitAt = game.time;
+      const dmg = info && Number.isFinite(info.damage) ? Math.max(1, Math.round(info.damage)) : 1;
+      victim.hp = Math.max(0, victim.hp - dmg); victim.hitAt = game.time;
       game.emit('hit', { victim, info });
       game.sfx(victim === me ? 'hit' : 'hitmark');
       if (victim === me && link) send({ k: 'hit', g, r: m.round, h: me.hp });

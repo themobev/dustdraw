@@ -15,9 +15,15 @@ export function makePlayer(id) {
     moveX: 0, moveZ: 0,      // current horizontal velocity, world space
     hp: CFG.HITS_TO_KILL,
     alive: true,
+    vy: 0,                   // vertical speed, m/s (positive up)
+    grounded: true,          // standing on the ground or on top of something (false while jumping or falling)
+    airDashed: false,        // the one air dash of this airtime has been used
+    gun: 0,                  // index into GUNS (guns.js): how far up the ladder this player is. Set by match.js
+    spread: 0,               // radians: how far off the dot the next shot may go (0 for guns that are always true)
+    fuseAt: -99,             // game.time the trigger of a delayed gun was last pulled (drives its animation)
     dashT: 0,                // > 0 while dashing
     dashCd: 0,               // seconds until dash is ready
-    nextFireAt: 0,           // game.time when the pistol is ready again
+    nextFireAt: 0,           // game.time when the gun is ready again
     shotAt: -99,             // game.time stamps that drive animation
     hitAt: -99,
     diedAt: -99,
@@ -32,6 +38,7 @@ export function makePlayer(id) {
 export function placeAtSpawn(p, spawn) {
   p.pos.copy(spawn.pos); p.yaw = spawn.yaw; p.pitch = 0; p.speed = 0; p.moveX = p.moveZ = 0;
   p.hp = CFG.HITS_TO_KILL; p.alive = true; p.dashT = 0; p.dashCd = 0; p.emote = false;
+  p.vy = 0; p.grounded = true; p.airDashed = false; p.spread = 0; p.fuseAt = -99;
   p.shotAt = p.hitAt = p.diedAt = -99;
 }
 

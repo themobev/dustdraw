@@ -2,8 +2,10 @@
 // Contract: createAudio(game) -> { play(name, {pos?:Vector3, vol?:number, tag?:string}), unlock(), update(dt) }
 //   unlock() must be called from a user gesture; play() before that is a silent no-op. Unknown names are ignored.
 //   With `pos` the sound is attenuated, panned and dulled by distance from game.camera; without it, full and centred.
-// Names: shot, impact ({tag}: ground|wood|hay|stone|metal|other), hit (I was hit), hitmark (my shot landed), dash,
-//        step, roundstart, roundwin, roundlose, matchwin, matchlose, click, dryfire, whiz (a bullet passing close),
+// Names: shot ({gun}: a row of guns.js; each gun has its own voice, built from the row's `sound` numbers),
+//        impact ({tag}: ground|wood|hay|stone|metal|other), hit (I was hit), hitmark (my shot landed), dash,
+//        step, jump, land, fuse (the hammer and hiss of a delayed gun), promote (I moved up the ladder),
+//        roundstart, roundwin, roundlose, matchwin, matchlose, click, dryfire, whiz (a bullet passing close),
 //        tick (each second of the countdown).
 // Optional extras: setVolume(0..1), setMuted(bool), setWind(bool), names() -> string[], unlocked() -> bool,
 //   debugRender(name, opts) -> Promise<{ peak, rms, bad, seconds }> (offline render of one sound, for tests).
@@ -22,9 +24,10 @@ const TUNE = {
   WIND_GAIN: 0.045,
   // --- per-sound levels (multiplied by opts.vol) ---
   LEVEL: { shot: 1.0, impact: 0.8, hit: 0.9, hitmark: 0.5, dash: 0.5, step: 0.3, roundstart: 0.5, roundwin: 0.55,
-    roundlose: 0.55, matchwin: 0.45, matchlose: 0.5, click: 0.5, dryfire: 0.45, whiz: 0.5, tick: 0.5 },
+    roundlose: 0.55, matchwin: 0.45, matchlose: 0.5, click: 0.5, dryfire: 0.45, whiz: 0.5, tick: 0.5, jump: 0.3, land: 0.42, fuse: 0.5, promote: 0.5 },
 };
 const SR = 44100;
+const SHOT_DEFAULT = { pitch: 1, body: 1, crack: 1, tail: 1.15, boom: 0, level: 1 };   // the first gun's voice
 const rnd = (a, b) => a + Math.random() * (b - a);
 
 // ---------------------------------------------------------------- shared buffers (not tied to any one context)
@@ -89,19 +92,43 @@ function bell(ctx, dest, t, base, peak, dur) {
 
 // ---------------------------------------------------------------- the sounds: fn(ctx, out, t, opts)
 const SOUNDS = {
-  // The revolver. Three layers: a sharp crack, a low driven body thump, and a noisy tail with a slap-back.
-  shot: { dur: 1.7, ref: 7, fn(ctx, out, t) {
-    const p = rnd(0.96, 1.04), bus = ctx.createGain(); bus.gain.value = 0.62; bus.connect(out);
-    noise(ctx, bus, t, 'highpass', 2400, 1100, 0.7, 0.075, 0.9, 0.0005);                 // crack
-    noise(ctx, bus, t, 'bandpass', 3900 * p, 1400, 1.1, 0.04, 0.55, 0.0005);
-    const drive = ctx.createWaveShaper(); drive.curve = driveCurve; drive.connect(bus);  // body
-    tone(ctx, drive, t, 'sine', 175 * p, 41, 0.36, 1.0, 0.001, 0.15);
-    tone(ctx, drive, t, 'triangle', 96 * p, 35, 0.28, 0.55, 0.001, 0.2);
-    noise(ctx, drive, t, 'lowpass', 950, 140, 0.7, 0.22, 0.7, 0.001);
+  // A gunshot. Three layers: a sharp crack, a low driven body thump, and a noisy tail with a slap-back. Each gun
+  // shifts and reweights them (guns.js `sound`): a pocket pistol is a high dry snap, the buffalo rifle a slow boom.
+  shot: { dur: 2.4, ref: 7, fn(ctx, out, t, o) {
+    const S = (o.gun && o.gun.sound) || SHOT_DEFAULT;
+    const p = rnd(0.96, 1.04) * S.pitch, bus = ctx.createGain(); bus.gain.value = 0.62 * S.level; bus.connect(out);
+    noise(ctx, bus, t, 'highpass', 2400 * p, 1100 * p, 0.7, 0.075, 0.9 * S.crack, 0.0005);       // crack
+    noise(ctx, bus, t, 'bandpass', 3900 * p, 1400 * p, 1.1, 0.04, 0.55 * S.crack, 0.0005);
+    const drive = ctx.createWaveShaper(); drive.curve = driveCurve; drive.connect(bus);          // body
+    const body = ctx.createGain(); body.gain.value = S.body; body.connect(drive);
+    tone(ctx, body, t, 'sine', 175 * p, 41, 0.36, 1.0, 0.001, 0.15);
+    tone(ctx, body, t, 'triangle', 96 * p, 35, 0.28, 0.55, 0.001, 0.2);
+    noise(ctx, body, t, 'lowpass', 950 * p, 140, 0.7, 0.22, 0.7, 0.001);
+    if (S.boom > 0) tone(ctx, bus, t, 'sine', 64, 30, 0.55, 0.9 * S.boom, 0.004, 0.3);            // sub-bass push of the big guns
     const tail = ctx.createGain(), dl = ctx.createDelay(0.5), fb = ctx.createGain(), lp = ctx.createBiquadFilter(); // tail
-    dl.delayTime.value = 0.12 * rnd(0.9, 1.1); fb.gain.value = 0.3; lp.type = 'lowpass'; lp.frequency.value = 1500;
+    dl.delayTime.value = 0.12 * rnd(0.9, 1.1); fb.gain.value = 0.3; lp.type = 'lowpass'; lp.frequency.value = 1500 * Math.sqrt(p);
     tail.connect(bus); tail.connect(dl); dl.connect(lp); lp.connect(fb); fb.connect(dl); lp.connect(bus);
-    noise(ctx, tail, t + 0.008, 'lowpass', 3400, 320, 0.5, 1.15, 0.34, 0.012);
+    noise(ctx, tail, t + 0.008, 'lowpass', 3400 * p, 320, 0.5, S.tail, 0.34, 0.012);
+  } },
+  // A delayed gun's trigger: the cock snapping down, then powder fizzing until the shot.
+  fuse: { dur: 0.4, ref: 4, max: 2, fn(ctx, out, t) {
+    noise(ctx, out, t, 'bandpass', 2900, 2900, 3, 0.016, 0.9, 0.0005);
+    noise(ctx, out, t + 0.02, 'highpass', 4200, 7500, 0.8, 0.26, 0.5, 0.05);
+    noise(ctx, out, t + 0.02, 'bandpass', 1800, 2600, 1.5, 0.2, 0.25, 0.03);
+  } },
+  jump: { dur: 0.2, ref: 3, max: 3, gap: 0.08, fn(ctx, out, t) {
+    noise(ctx, out, t, 'bandpass', 420, 1100, 0.9, 0.13, 0.8, 0.02);      // cloth and a boot leaving the dirt
+    noise(ctx, out, t, 'lowpass', 380, 160, 0.8, 0.06, 0.6, 0.002);
+  } },
+  land: { dur: 0.25, ref: 3, max: 3, gap: 0.08, fn(ctx, out, t) {
+    const p = rnd(0.9, 1.1);
+    noise(ctx, out, t, 'lowpass', 560 * p, 150, 0.9, 0.13, 1.0, 0.002);
+    tone(ctx, out, t, 'sine', 88 * p, 46, 0.11, 0.8, 0.002);
+    noise(ctx, out, t + 0.015, 'bandpass', 2400 * p, 1500, 0.8, 0.05, 0.16, 0.004);
+  } },
+  promote: { dur: 1.3, ref: 10, fn(ctx, out, t) {
+    noise(ctx, out, t, 'bandpass', 2400, 2400, 4, 0.02, 0.6, 0.0005); noise(ctx, out, t + 0.07, 'bandpass', 3200, 3200, 4, 0.02, 0.7, 0.0005); // a gun being cocked
+    pluck(ctx, out, t + 0.14, 16, 0.42, 0.9); pluck(ctx, out, t + 0.26, 24, 0.46, 1.0);
   } },
   impact: { dur: 0.5, ref: 4, max: 5, fn(ctx, out, t, o) {
     const tag = o.tag, p = rnd(0.9, 1.1);

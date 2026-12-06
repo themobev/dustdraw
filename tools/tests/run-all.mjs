@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
-const tests = ['lobby', 'duel', 'fullmatch', 'simul', 'forfeit', 'bot', 'polish', 'botplay'];
+const tests = ['lobby', 'duel', 'fullmatch', 'simul', 'forfeit', 'bot', 'polish', 'jump', 'ladder', 'botplay'];
 const port = +process.argv[2] || 8815;
 const results = [];
 for (let i = 0; i < tests.length; i++) {

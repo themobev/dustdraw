@@ -1,13 +1,17 @@
 // The practice bot: a duellist that plays by the same rules as a person.
 // Contract: createBot(game) -> { start(), stop(), update(dt) }
 //   main.js calls start() when a practice match begins, update(dt) every frame while it runs, stop() when it ends.
-//   The bot drives game.foe (which is `authoritative` in practice mode): pos, yaw, pitch, speed, moveX, moveZ, dashT,
-//   dashCd. It moves with physics.moveCylinder at CFG.WALK_SPEED, dashes under CFG.DASH_*, and fires with
+//   The bot drives game.foe (which is `authoritative` in practice mode): pos (height included), vy, grounded, yaw,
+//   pitch, speed, moveX, moveZ, dashT, dashCd. It moves with physics.moveCylinder / stepVertical at CFG.WALK_SPEED,
+//   jumps and dashes (on the ground or once per airtime) under the same CFG numbers as the player, and fires with
 //   game.pistol.fire(game.foe, { origin: its eye, dir }). It acts only while match.phase is 'play' and it is alive.
+//   It climbs the gun ladder like the player: match.js sets game.foe.gun, and everything below reads that gun's row
+//   of guns.js (bullet speed and drop for its lead, cooldown, ignition delay, range, recoil, moving spread).
 // Optional extras beyond the contract:
 //   setLevel('easy' | 'normal' | 'hard'), level      difficulty (default TUNE.LEVEL; `?bot=easy` in the URL also sets it)
 //   debug() -> snapshot of what it is doing (state, post, path, belief, eye). Allocates; for tests and the console.
-//   It emits the `shot` {who: foe, shot} and `dash` {who: foe} game events for its own shots and dashes.
+//   It emits the `dash`, `jump` and `land` {who: foe} game events for itself (its shots are announced, like the
+//   player's, by main.js through pistol.onShot).
 //   TUNE is exported.
 //
 // How it thinks, in short.
@@ -27,10 +31,18 @@
 //   Aiming: turn rate limited, a reaction delay after first sight, an error that wanders, grows with distance and
 //     with both players' movement and settles the longer it tracks, partial lead, recoil. It only pulls the
 //     trigger when it believes it is on target and the shot the pistol would actually fire is clear of the map.
+//   Guns: with a gun that is only true standing still (guns.js `spread`) it plants its feet shortly before the gun
+//     is ready and fires once its spread has closed; with a delayed gun it holds its aim until the shot has left;
+//     it holds over for bullet drop, and closes in when its gun cannot reach.
+//   Height: it aims at the player's real height (a jumping or perched player), leads a jump along its arc, and is
+//     less sure of an airborne target. It jumps itself now and then: a hop or a hop-and-air-dash when shot at or
+//     while strafing in a duel (only when its gun allows a shot in the air, or just after it has fired), and
+//     sometimes a leaping air dash instead of a ground dash when crossing open ground. Never indoors.
 import * as THREE from 'three';
 import { CFG } from './config.js';
-import { moveCylinder, cylinderOverlaps, sweepBox, raycast } from './physics.js';
+import { moveCylinder, cylinderOverlaps, sweepBox, raycast, stepVertical } from './physics.js';
 import { lookDir } from './state.js';
+import { gunOf } from './guns.js';
 
 export const TUNE = {
   LEVEL: 'normal',
@@ -68,6 +80,9 @@ export const TUNE = {
   ERR_BASE: 0.009,          // rad of aim error on a still target, standing still, settled
   ERR_TARGET_MOVE: 0.034,   // extra rad when the target moves at walking speed
   ERR_SELF_MOVE: 0.016,     // extra rad when the bot itself walks
+  ERR_TARGET_AIR: 0.02,     // extra rad while the target is off the ground
+  ERR_SELF_AIR: 0.014,      // extra rad while the bot itself is off the ground
+  DROP_COMP: [0.75, 1.05],  // fraction of the bullet's drop it holds over for (rolled per sighting)
   ERR_DIST: 0.012,          // error grows by this fraction per metre of range (on top of the angle itself)
   ERR_UNSETTLED: 2.2,       // error multiplier (plus one) at the instant of acquiring, decaying with ...
   SETTLE_TAU: 0.45,         // ... this time constant (s) while it keeps the target in sight
@@ -76,7 +91,7 @@ export const TUNE = {
   FIRE_TOL: 0.01,           // rad: fires when its aim is this close to where it means to aim ...
   FIRE_TOL_ERR: 0.5,        // ... plus this fraction of the current error (it is less fussy on hard shots)
   LEAD: [0.5, 1.0],         // fraction of the correct lead it gives a moving target (rolled per sighting)
-  RECOIL_PITCH: 1.0,        // multiples of CFG.RECOIL_PITCH thrown into its view per shot
+  RECOIL_PITCH: 1.0,        // multiples of its gun's recoil pitch thrown into its view per shot
   RECOIL_ERR: 1.6,          // multiples of the current error thrown into its aim per shot
   RECOIL_UNSETTLE: 0.3,     // fraction of settling kept after a shot
   LINE_CHECK_EVERY: 0.08,   // s between line-of-fire checks while waiting for a clear shot
@@ -122,6 +137,19 @@ export const TUNE = {
   DUEL_STRAFE: [0.5, 1.3],  // s between changes of strafe direction
   DUEL_NEAR: 6, DUEL_FAR: 16, // m: backs off inside NEAR, closes in beyond FAR
   DUEL_TO_COVER_AFTER: 2.5, // s of open fighting after which it will take cover if some is in reach
+
+  // ---- guns that are only true standing still, guns with a delay, short guns ----
+  STILL_LEAD: 0.3,          // s before such a gun is ready that it stops walking (it must also have the player in sight)
+  SPREAD_OK: 0.45,          // fires once its spread is under this fraction of the angle the player's body covers
+  RANGE_MARGIN: 2,          // m inside its gun's range before it will fire; beyond that it works closer
+
+  // ---- jump ----
+  DUEL_JUMP_RATE: 0.22,     // chance per second (times level dodge) to hop while strafing in a duel
+  AIR_DASH_CHANCE: 0.5,     // chance that such a hop is followed by a dash in the air
+  HOP_DODGE: 0.35,          // near miss in the open: chance (times level dodge) that the dodge is a hop and air dash
+                            //   rather than a ground dash, and chance of a plain hop when the dash is cooling down
+  LEAP_CHANCE: 0.35,        // crossing open ground: share of its dashes that are a jump and air dash instead
+  JUMP_AFTER_SHOT: 0.9,     // with a gun that is not true in the air it only hops while this long remains before its next shot
 
   // ---- dash ----
   DASH_OPEN_RATE: 0.5,      // chance per second to dash while crossing ground the believed enemy can see
@@ -189,7 +217,12 @@ export function createBot(game) {
   const mv = { active: false, arrived: true, failed: false, n: 0, i: 0, xs: new Float32Array(72), zs: new Float32Array(72), dx: 0, dz: 0, slowT: 0, stuck: 0, sideT: 0, sideX: 0, sideZ: 0, pullT: 0, speedK: 1 };
   let strafeX = 0, strafeZ = 0, strafeOn = false;
   let dashReq = false, dashX = 0, dashZ = 0, dashDX = 0, dashDZ = -1;
-  let dodgeAt = -1, dodgeX = 0, dodgeZ = 0;
+  let dodgeAt = -1, dodgeX = 0, dodgeZ = 0, dodgeHop = false;
+  let jumpReq = false, airDashAt = -1, adX = 0, adZ = 0;   // a jump asked for; when (and which way) to dash once in the air
+  let plant = false;                              // standing still on purpose so that its gun shoots true
+  let belY = 0, thrY = 0;                         // height of the believed player's feet; the height the cover tests assume
+  let dropK = 0.9, jumps = 0;
+  const houseZ = (game.world.dims && game.world.dims.houseFrontZ) || 16;
   let wdX = 0, wdZ = 0, wdT = 0, lastX = 0, lastZ = 0;
   // hold
   const hold = { sub: 'toHide', hx: 0, hz: 0, ex: 0, ez: 0, wx: 0, wz: 0, wideAt: 0, lean: 0, pair: false, tx: 0, tz: 0, virtual: false, bx: 0, bz: 0, pairT: -99, until: 0, t0: 0, peekT0: 0, patience: 8, exposedT: 0, hideFor: 0 };
@@ -237,11 +270,11 @@ export function createBot(game) {
   function exposed(x, z, tx, tz) {
     let dx = x - tx, dz = z - tz; const d = Math.hypot(dx, dz);
     if (d < 0.5) return true;
-    dx /= d; dz /= d; const px = -dz, pz = dx, ty = CFG.EYE_HEIGHT;
+    dx /= d; dz /= d; const px = -dz, pz = dx, ty = CFG.EYE_HEIGHT + thrY;
     return clearLine(tx, ty, tz, x, 1.72, z) || clearLine(tx, ty, tz, x + px * 0.33, 1.3, z + pz * 0.33) || clearLine(tx, ty, tz, x - px * 0.33, 1.3, z - pz * 0.33)
       || clearLine(tx, ty, tz, x, 1.0, z) || clearLine(tx, ty, tz, x + px * 0.25, 0.45, z + pz * 0.25) || clearLine(tx, ty, tz, x - px * 0.25, 0.45, z - pz * 0.25);
   }
-  const seesFrom = (x, z, tx, tz) => clearLine(x, CFG.EYE_HEIGHT, z, tx, TUNE.CHEST, tz) || clearLine(x, CFG.EYE_HEIGHT, z, tx, TUNE.HEAD, tz);
+  const seesFrom = (x, z, tx, tz) => clearLine(x, CFG.EYE_HEIGHT, z, tx, TUNE.CHEST + thrY, tz) || clearLine(x, CFG.EYE_HEIGHT, z, tx, TUNE.HEAD + thrY, tz);
   // Could a shot from the hip at (x, z) reach (tx, tz)? The pistol shoots past anything within its own peek distance
   // of the gun (a sill, a jamb), so only what lies beyond that counts. The gun is taken to be on the right, at hip height.
   function gunClear(x, z, tx, tz) {
@@ -250,7 +283,7 @@ export function createBot(game) {
     dx /= d; dz /= d;
     for (let k = 0; k < 2; k++) {
       const off = TUNE.GUN_SIDE[k], gx = x - dz * off + dx * skip, gz = z + dx * off + dz * skip;
-      if (!clearLine(gx, TUNE.GUN_HEIGHT, gz, tx, TUNE.CHEST, tz)) return false;
+      if (!clearLine(gx, TUNE.GUN_HEIGHT, gz, tx, TUNE.CHEST + thrY, tz)) return false;
     }
     return true;
   }
@@ -387,7 +420,11 @@ export function createBot(game) {
   function lanePair(node, lane) {
     const key = node * 64 + lane;
     let r = laneCache.get(key);
-    if (!r) { r = { ok: false, hx: 0, hz: 0, ex: 0, ez: 0, wx: 0, wz: 0, lean: 0 }; r.ok = findPair(node, lanes[lane].x, lanes[lane].z, r); laneCache.set(key, r); }
+    if (!r) { // (a lane is a place on the ground, whatever height the player was last seen at)
+      const keep = thrY; thrY = 0;
+      r = { ok: false, hx: 0, hz: 0, ex: 0, ez: 0, wx: 0, wz: 0, lean: 0 }; r.ok = findPair(node, lanes[lane].x, lanes[lane].z, r); laneCache.set(key, r);
+      thrY = keep;
+    }
     return r;
   }
   // One small piece of that preparation per call; update() calls it while the bot may not act (countdown, round end).
@@ -403,6 +440,7 @@ export function createBot(game) {
   function computePair() {
     const p = pts[post], ax = p.pos.x, az = p.pos.z;
     hold.pairT = game.time; hold.virtual = false; hold.tx = hold.bx = belX; hold.tz = hold.bz = belZ;
+    thrY = belValid ? belY : 0;
     hold.pair = belValid && findPair(post, belX, belZ, hold);
     if (!hold.pair) { // nothing to peek at from here: hold an angle on one of the lanes the player could come down
       hold.virtual = true;
@@ -442,7 +480,7 @@ export function createBot(game) {
     }
   }
   function choosePost(mode, exclude) {
-    floodFromBot();
+    floodFromBot(); thrY = belValid ? belY : 0;
     let best = -1, bs = -Infinity;
     const ownDoor = game.world.spawns[foe.side].pos, homeUnsafe = Math.hypot(belX - ownDoor.x, belZ - ownDoor.z) < 9;
     if (mode === 'stage') {
@@ -526,7 +564,7 @@ export function createBot(game) {
   }
 
   function resetRound(startPlan) {
-    stopWalking(); strafeOn = false; dashReq = false; dodgeAt = -1;
+    stopWalking(); strafeOn = false; dashReq = false; dodgeAt = -1; jumpReq = false; airDashAt = -1; plant = false; belY = thrY = 0;
     seen = false; sightT = 0; unseenT = 99; settle = 0; decided = false; clearT = 0;
     errX = errY = errGX = errGY = 0; errT = 0; aimOff = 9; blockedT = 0; leanCur = 0;
     hVX = hVZ = 0; hLastX = me.pos.x; hLastZ = me.pos.z;
@@ -544,6 +582,18 @@ export function createBot(game) {
 
   // ------------------------------------------------------------------ events
   function setBelief(x, z) { belX = x; belZ = z; belT = game.time; belValid = true; clearT = 0; }
+  // Its own shot has left the gun (at once, or after the gun's delay): the view kicks and its aim is shaken.
+  game.on('shot', ({ who }) => {
+    if (!running || who !== foe) return;
+    const r = gunOf(foe).recoil;
+    firedAt = game.time;
+    foe.pitch += r[0] * TUNE.RECOIL_PITCH * rnd(0.8, 1.1); foe.yaw += (Math.random() - 0.5) * 2 * r[1];
+    errX += gauss() * sigma * TUNE.RECOIL_ERR; errY += gauss() * sigma * TUNE.RECOIL_ERR * 0.6; settle *= TUNE.RECOIL_UNSETTLE;
+  });
+  game.on('land', ({ who }) => { // a landing close by is heard like footsteps
+    if (!running || who !== me || seen || state === 'idle' || !foe.alive || hDist > TUNE.HEAR_STEPS * 1.4) return;
+    lastContact = game.time; setBelief(me.pos.x + gauss() * 0.6, me.pos.z + gauss() * 0.6);
+  });
   game.on('countdown', () => { if (running) resetRound(false); });
   game.on('roundStart', () => { if (running) resetRound(true); });
   game.on('shot', ({ who, shot }) => {
@@ -561,11 +611,14 @@ export function createBot(game) {
     if (state === 'hold') {
       if ((hold.sub === 'peek' || hold.sub === 'toPeek') && hold.pair && Math.random() < TUNE.DUCK_CHANCE * L.dodge) { hold.sub = 'toHide'; hold.hideFor = rndIn(TUNE.HIDE_AFTER_SCARE); }
       if (Math.random() < TUNE.REPOSITION_CHANCE) takeCover(post);
-    } else if (foe.dashCd <= 0 && Math.random() < TUNE.DODGE_CHANCE * L.dodge) {
+    } else {
       // sideways to the shot, towards wherever it is already heading if it is walking
       let sx = -shot.d[2], sz = shot.d[0]; const l = Math.hypot(sx, sz) || 1; sx /= l; sz /= l;
       const pref = foe.moveX * sx + foe.moveZ * sz, sign = Math.abs(pref) > 0.5 ? Math.sign(pref) : (Math.random() < 0.5 ? -1 : 1);
-      dodgeAt = game.time + rndIn(TUNE.DODGE_DELAY); dodgeX = sx * sign; dodgeZ = sz * sign;
+      const hop = Math.random() < TUNE.HOP_DODGE * L.dodge && jumpOk();
+      if (foe.dashCd <= 0 ? Math.random() < TUNE.DODGE_CHANCE * L.dodge : hop) { // (dash cooling down: a plain hop at most)
+        dodgeAt = game.time + rndIn(TUNE.DODGE_DELAY); dodgeX = sx * sign; dodgeZ = sz * sign; dodgeHop = hop;
+      }
     }
   });
   game.on('hit', ({ victim }) => {
@@ -610,11 +663,12 @@ export function createBot(game) {
       if (!seen) {
         const fresh = unseenT > TUNE.FORGET; // a new sighting, as opposed to the player popping back out where it was looking
         reactNeed = (fresh ? rndIn(TUNE.REACT) + hDist * TUNE.AIM_TIME_PER_M : TUNE.REPEEK_REACT * rndIn(TUNE.REACT)) * L.react;
-        leadK = rndIn(TUNE.LEAD); sightT = 0; settle = fresh ? 0 : settle * TUNE.REPEEK_SETTLE;
+        leadK = rndIn(TUNE.LEAD); dropK = rndIn(TUNE.DROP_COMP); sightT = 0; settle = fresh ? 0 : settle * TUNE.REPEEK_SETTLE;
         if (fresh) decided = false;
       }
       sightT += dt; settle += dt; unseenT = 0;
       belX = me.pos.x; belZ = me.pos.z; belT = t; belValid = true; clearT = 0; lastContact = t;
+      if (me.grounded !== false) belY = me.pos.y;   // (standing on something; a jump does not change where it thinks they stand)
     } else {
       unseenT += dt;
       if (me.alive && hDist < TUNE.HEAR_STEPS && Math.hypot(hVX, hVZ) > 2 && t - hearStepT > 0.5) { // footsteps close by
@@ -624,7 +678,7 @@ export function createBot(game) {
       }
       if (belValid) { // looking at the believed place and nobody is there
         const bx = belX - foe.pos.x, bz = belZ - foe.pos.z, bd = Math.hypot(bx, bz);
-        const looking = bd < 1.2 || (Math.abs(wrap(Math.atan2(-bx, -bz) - foe.yaw)) < 0.8 && clearLine(eye.x, eye.y, eye.z, belX, TUNE.CHEST, belZ));
+        const looking = bd < 1.2 || (Math.abs(wrap(Math.atan2(-bx, -bz) - foe.yaw)) < 0.8 && clearLine(eye.x, eye.y, eye.z, belX, TUNE.CHEST + belY, belZ));
         clearT = looking ? clearT + dt : 0;
         if (clearT > TUNE.CLEAR_TIME) belValid = false;
       }
@@ -646,8 +700,15 @@ export function createBot(game) {
   }
 
   // ------------------------------------------------------------------ thinking
+  // May it leave the ground now? Outdoors only (a lintel would catch it), never from a post, and with a gun that
+  // is not true in the air only while that gun is far from ready (or nobody is in sight to shoot at).
+  function jumpOk() {
+    if (!foe.grounded || foe.dashT > 0 || state === 'hold' || Math.abs(foe.pos.z) > houseZ - 1.5) return false;
+    return !gunOf(foe).spread || !seen || foe.nextFireAt - game.time > TUNE.JUMP_AFTER_SHOT;
+  }
+  function tryJump() { if (!jumpOk()) return false; jumpReq = true; return true; }
   function tryDash(dx, dz) {
-    if (foe.dashCd > 0 || foe.dashT > 0) return false;
+    if (foe.dashCd > 0 || foe.dashT > 0 || (!foe.grounded && foe.airDashed)) return false;
     if (roomAlong(foe.pos.x, foe.pos.z, dx, dz, CFG.DASH_SPEED * CFG.DASH_TIME) < TUNE.DASH_MIN_ROOM) return false;
     dashReq = true; dashX = dx; dashZ = dz; return true;
   }
@@ -669,13 +730,28 @@ export function createBot(game) {
   function think(dt) {
     const t = game.time;
     mv.speedK = 1;
-    if (dodgeAt > 0 && t >= dodgeAt) { dodgeAt = -1; if (state !== 'hold' || hold.sub === 'peek') { if (!tryDash(dodgeX, dodgeZ)) tryDash(-dodgeX, -dodgeZ); } }
+    if (dodgeAt > 0 && t >= dodgeAt) {
+      dodgeAt = -1;
+      if (dodgeHop && tryJump()) { if (foe.dashCd <= 0.15) { airDashAt = t + rnd(0.1, 0.22); adX = dodgeX; adZ = dodgeZ; } }
+      else if (state !== 'hold' || hold.sub === 'peek') { if (!tryDash(dodgeX, dodgeZ)) tryDash(-dodgeX, -dodgeZ); }
+    }
+    if (airDashAt > 0 && t >= airDashAt) { airDashAt = -1; if (!foe.grounded && !tryDash(adX, adZ)) tryDash(-adX, -adZ); }
+    // A gun that is only true standing still: stop walking shortly before it is ready, until the shot has left.
+    const gun = gunOf(foe);
+    // (Not while its own cover is in the way of the shot: then it has to move to find a line first.)
+    plant = (!!gun.spread && seen && foe.grounded && foe.nextFireAt - t < TUNE.STILL_LEAD && sightT > reactNeed * 0.4 && hDist < gun.range && blockedT < 0.25) || game.pistol.fusing(foe);
 
     if (state === 'travel' || state === 'search') {
       if (seen && !decided && sightT > 0.12) { sighted(); if (state === 'duel') return; }
       if (seen || t - belT < TUNE.LOOK_MEMORY) lookAtBelief(0); else { lookMode = 0; scanAmp = 0; }
       // crossing ground the enemy can probably see: sometimes dash
-      if (foe.dashCd <= 0 && belValid && Math.random() < TUNE.DASH_OPEN_RATE * dt && exposed(foe.pos.x, foe.pos.z, belX, belZ)) tryDashAlongPath();
+      if (foe.dashCd <= 0 && !plant && belValid && Math.random() < TUNE.DASH_OPEN_RATE * dt && exposed(foe.pos.x, foe.pos.z, belX, belZ)) {
+        const dx = mv.active && !mv.arrived ? mv.xs[mv.i] - foe.pos.x : 0, dz = mv.active && !mv.arrived ? mv.zs[mv.i] - foe.pos.z : 0, d = Math.hypot(dx, dz);
+        if (d > 4 && Math.random() < TUNE.LEAP_CHANCE && roomAlong(foe.pos.x, foe.pos.z, dx / d, dz / d, 4) >= 4 && tryJump()) { airDashAt = t + rnd(0.1, 0.2); adX = dx / d; adZ = dz / d; } // a leap
+        else tryDashAlongPath();
+      }
+      // its gun cannot reach the player it is looking at: do not settle here, go closer
+      if (seen && hDist > gun.range - TUNE.RANGE_MARGIN && state === 'travel' && mv.arrived) { advance(); return; }
       if (state === 'travel') {
         if (mv.failed) { takeCover(post); return; }
         if (mv.arrived) enterHold();
@@ -694,7 +770,10 @@ export function createBot(game) {
       const dx = belX - foe.pos.x, dz = belZ - foe.pos.z, d = Math.hypot(dx, dz) || 1, ux = dx / d, uz = dz / d;
       if (foe.speed < 1.5) duelSlowT += dt; else duelSlowT = 0;
       if (t >= duelFlipAt || duelSlowT > 0.25) { duelSign = -duelSign; duelFlipAt = t + rndIn(TUNE.DUEL_STRAFE); duelSlowT = 0; }
-      let radial = d < TUNE.DUEL_NEAR ? -0.6 : d > TUNE.DUEL_FAR ? 0.6 : 0;
+      let radial = d < TUNE.DUEL_NEAR ? -0.6 : d > Math.min(TUNE.DUEL_FAR, gun.range * 0.6) ? 0.6 : 0;
+      if (seen && Math.random() < TUNE.DUEL_JUMP_RATE * L.dodge * dt && tryJump() && foe.dashCd <= 0.2 && Math.random() < TUNE.AIR_DASH_CHANCE) {
+        airDashAt = t + rnd(0.12, 0.3); adX = strafeX; adZ = strafeZ;   // a hop, and a dash in the air the way it is strafing
+      }
       if (foe.hp < CFG.HITS_TO_KILL && d < TUNE.DUEL_FAR) radial -= 0.3;
       let sx = -uz * duelSign + ux * radial, sz = ux * duelSign + uz * radial; const l = Math.hypot(sx, sz) || 1;
       strafeX = sx / l; strafeZ = sz / l; strafeOn = true;
@@ -716,6 +795,7 @@ export function createBot(game) {
       if (sinceSeen > hold.patience * (belValid ? 1 : TUNE.PATIENCE_NO_BELIEF)) { advance(); return; }
       if (t - hold.t0 > hold.patience * TUNE.HOLD_MAX && t - firedAt > 6) { if (belValid) takeCover(post); else advance(); return; } // glimpses but never a shot from here
       if (seen && hDist < TUNE.CLOSE_RANGE) { enterDuel(); return; }
+      if (seen && sightT > 1 && hDist > gun.range - TUNE.RANGE_MARGIN) { advance(); return; }   // in sight but out of its gun's reach
 
       if (!hold.pair) { // nowhere to hide here: stand and watch briefly
         goTo(hold.ex, hold.ez);
@@ -778,6 +858,15 @@ export function createBot(game) {
   // ------------------------------------------------------------------ walking (same model as the player's controller)
   function walk(dt, act) {
     foe.dashCd = Math.max(0, foe.dashCd - dt);
+    // jump, gravity, landing: the same rules as the player's controller
+    if (foe.grounded) foe.airDashed = false;
+    if (jumpReq) {
+      jumpReq = false;
+      if (act && foe.grounded) { foe.grounded = false; foe.vy = Math.sqrt(2 * CFG.GRAVITY * CFG.JUMP_HEIGHT); jumps++; game.emit('jump', { who: foe }); }
+    }
+    const landed = stepVertical(cols(), foe, dt, CFG.GRAVITY * (foe.dashT > 0 && !foe.grounded ? CFG.AIR_DASH_GRAVITY : 1));
+    if (landed) game.emit('land', { who: foe, speed: landed });
+    const air = !foe.grounded;
     let wx = 0, wz = 0, wsp = 0;
     if (act) {
       if (mv.active && !mv.arrived) {
@@ -801,14 +890,16 @@ export function createBot(game) {
           }
         }
       } else if (strafeOn) { wx = strafeX; wz = strafeZ; wsp = CFG.WALK_SPEED; }
+      if (plant && !air) wsp = 0;                     // feet planted for a true shot
       if (dashReq) {
         dashReq = false;
-        if (foe.dashCd <= 0 && foe.dashT <= 0) {
+        if (foe.dashCd <= 0 && foe.dashT <= 0 && !(air && foe.airDashed)) {
+          if (air) { foe.airDashed = true; foe.vy *= CFG.AIR_DASH_VY; }
           foe.dashT = CFG.DASH_TIME; foe.dashCd = CFG.DASH_COOLDOWN; dashDX = dashX; dashDZ = dashZ;
           game.emit('dash', { who: foe });
         }
       }
-    } else { foe.dashT = 0; dashReq = false; }
+    } else { foe.dashT = 0; dashReq = false; airDashAt = -1; }
 
     let vx = foe.moveX, vz = foe.moveZ, sx = 0, sz = 0, left = dt;
     if (foe.dashT > 0) {
@@ -820,7 +911,7 @@ export function createBot(game) {
     }
     if (left > 0) {
       const tx = wx * wsp, tz = wz * wsp, ex = tx - vx, ez = tz - vz, e = Math.hypot(ex, ez);
-      const maxDv = (wsp > 0 ? TUNE.ACCEL : TUNE.DECEL * (act ? 1 : 2)) * left;
+      const maxDv = (wsp > 0 ? TUNE.ACCEL * (air ? CFG.AIR_CONTROL : 1) : TUNE.DECEL * (air ? CFG.AIR_DRAG : act ? 1 : 2)) * left;
       if (e <= maxDv) { vx = tx; vz = tz; } else { vx += ex / e * maxDv; vz += ez / e * maxDv; }
       sx += vx * left; sz += vz * left;
     }
@@ -837,7 +928,7 @@ export function createBot(game) {
       foe.moveX = vx; foe.moveZ = vz;
     }
     // making no headway towards a waypoint?
-    if (act && mv.active && !mv.arrived && mv.sideT <= 0 && wsp > 0.8 && foe.speed < 0.3 * wsp) {
+    if (act && !air && mv.active && !mv.arrived && mv.sideT <= 0 && wsp > 0.8 && foe.speed < 0.3 * wsp) {
       mv.slowT += dt;
       if (mv.slowT > TUNE.STUCK_TIME) {
         mv.slowT = 0; mv.stuck++;
@@ -853,18 +944,24 @@ export function createBot(game) {
     let yawDes = foe.yaw, pitchDes = 0;
     if (seen) {
       const tSp = Math.hypot(hVX, hVZ), W = CFG.WALK_SPEED;
-      sigma = L.err * (TUNE.ERR_BASE + TUNE.ERR_TARGET_MOVE * Math.min(1.5, tSp / W) + TUNE.ERR_SELF_MOVE * Math.min(1.5, foe.speed / W))
+      const gun = gunOf(foe), mAir = me.grounded === false;
+      sigma = L.err * (TUNE.ERR_BASE + TUNE.ERR_TARGET_MOVE * Math.min(1.5, tSp / W) + TUNE.ERR_SELF_MOVE * Math.min(1.5, foe.speed / W)
+        + (mAir ? TUNE.ERR_TARGET_AIR : 0) + (foe.grounded ? 0 : TUNE.ERR_SELF_AIR))
         * (1 + TUNE.ERR_UNSETTLED * Math.exp(-settle / TUNE.SETTLE_TAU)) * (1 + hDist * TUNE.ERR_DIST);
       errT -= dt;
       if (errT <= 0) { errT = rndIn(TUNE.ERR_RESAMPLE); errGX = gauss() * sigma; errGY = gauss() * sigma * 0.6; }
       const k = 1 - Math.exp(-TUNE.ERR_FOLLOW * dt);
       errX += (errGX - errX) * k; errY += (errGY - errY) * k;
-      const lead = leadK * hDist / CFG.BULLET_SPEED;
-      const dx = me.pos.x + hVX * lead - eye.x, dz = me.pos.z + hVZ * lead - eye.z, dy = me.pos.y + (visChest ? TUNE.CHEST : TUNE.HEAD) - eye.y;
+      // Lead: where the player will be when the bullet gets there (the gun's delay included); a jump is followed
+      // along its arc; and the bullet's own drop is held over for.
+      const flight = hDist / gun.speed, lead = leadK * (flight + gun.delay);
+      const rise = mAir ? Math.max(-me.pos.y, (me.vy || 0) * lead - 0.5 * CFG.GRAVITY * lead * lead) : 0;
+      const dx = me.pos.x + hVX * lead - eye.x, dz = me.pos.z + hVZ * lead - eye.z;
+      const dy = me.pos.y + rise + (visChest ? TUNE.CHEST : TUNE.HEAD) + dropK * 0.5 * gun.drop * flight * flight - eye.y;
       yawDes = Math.atan2(-dx, -dz) + errX; pitchDes = Math.atan2(dy, Math.hypot(dx, dz)) + errY;
     } else if (lookMode === 1) {
       const dx = lookX - eye.x, dz = lookZ - eye.z, d = Math.hypot(dx, dz);
-      if (d > 0.6) { yawDes = Math.atan2(-dx, -dz) + (scanAmp ? Math.sin(t * 0.9 + scanPhase) * scanAmp : 0); pitchDes = Math.atan2(TUNE.CHEST - eye.y, d); }
+      if (d > 0.6) { yawDes = Math.atan2(-dx, -dz) + (scanAmp ? Math.sin(t * 0.9 + scanPhase) * scanAmp : 0); pitchDes = Math.atan2(TUNE.CHEST + (belValid && lookX === belX && lookZ === belZ ? belY : 0) - eye.y, d); }
     } else if (foe.speed > 1 && foe.dashT <= 0) yawDes = Math.atan2(-foe.moveX, -foe.moveZ);
     const maxStep = TUNE.TURN_RATE * L.turn * dt, g = Math.min(1, TUNE.TURN_GAIN * L.turn * dt);
     const dyaw = wrap(yawDes - foe.yaw), dpitch = pitchDes - foe.pitch;
@@ -874,11 +971,12 @@ export function createBot(game) {
   }
 
   function tryFire(dt) {
-    const t = game.time;
-    why = !seen ? 'blind' : t < foe.nextFireAt ? 'cooldown' : foe.dashT > 0 ? 'dashing' : t < me.protectedUntil ? 'protected'
-      : sightT < reactNeed ? 'reacting' : aimOff > TUNE.FIRE_TOL + TUNE.FIRE_TOL_ERR * sigma ? 'aiming' : '';
+    const t = game.time, gun = gunOf(foe);
+    lookDir(foe.yaw, foe.pitch, aimDir);   // every frame: a delayed shot leaves along the aim as it is by then
+    why = !seen ? 'blind' : game.pistol.fusing(foe) ? 'fuse' : t < foe.nextFireAt ? 'cooldown' : foe.dashT > 0 ? 'dashing' : t < me.protectedUntil ? 'protected'
+      : sightT < reactNeed ? 'reacting' : hDist > gun.range - TUNE.RANGE_MARGIN ? 'range'
+      : aimOff > TUNE.FIRE_TOL + TUNE.FIRE_TOL_ERR * sigma ? 'aiming' : '';
     if (why) { blockedT = Math.max(0, blockedT - dt); return; }
-    lookDir(foe.yaw, foe.pitch, aimDir);
     if (t - lineT >= TUNE.LINE_CHECK_EVERY) { // would the shot the pistol actually fires get there?
       lineT = t;
       const s = game.pistol.solve(foe, aim), need = Math.max(0.5, Math.hypot(me.pos.x - s.o[0], me.pos.z - s.o[2]) - 0.7);
@@ -886,13 +984,11 @@ export function createBot(game) {
       lineOk = !raycast(cols(), vO, vD, need); // the very test a bullet uses
     }
     if (!lineOk) { blockedT += dt; why = 'line'; return; }
-    blockedT = 0; lineT = -99;
-    const shot = game.pistol.fire(foe, aim);
-    if (!shot) return;
-    firedAt = t;
-    foe.pitch += CFG.RECOIL_PITCH * TUNE.RECOIL_PITCH * rnd(0.8, 1.1); foe.yaw += (Math.random() - 0.5) * 2 * CFG.RECOIL_YAW;
-    errX += gauss() * sigma * TUNE.RECOIL_ERR; errY += gauss() * sigma * TUNE.RECOIL_ERR * 0.6; settle *= TUNE.RECOIL_UNSETTLE;
-    game.emit('shot', { who: foe, shot });
+    blockedT = 0;
+    // a gun that is only true standing still: on target with a clear line, but its feet (or a landing) have not settled yet
+    if (gun.spread && (foe.spread || 0) > Math.max(0.004, TUNE.SPREAD_OK * CFG.HIT_RADIUS / Math.max(3, hDist))) { why = 'moving'; return; }
+    lineT = -99;
+    game.pistol.fire(foe, aim);   // (recoil and the rest follow when the shot leaves: see the `shot` listener above)
   }
 
   // ------------------------------------------------------------------ the frame
@@ -927,12 +1023,13 @@ export function createBot(game) {
     get level() { return level; },
     setLevel(name) { if (TUNE.LEVELS[name]) { level = name; L = TUNE.LEVELS[name]; } return level; },
     start() { running = true; state = 'idle'; buildStages(); resetRound(false); },
-    stop() { running = false; state = 'idle'; stopWalking(); strafeOn = false; foe.dashT = 0; foe.speed = foe.moveX = foe.moveZ = 0; },
+    stop() { running = false; state = 'idle'; stopWalking(); strafeOn = false; plant = false; jumpReq = false; airDashAt = -1; foe.dashT = 0; foe.speed = foe.moveX = foe.moveZ = 0; },
     update,
     debug() {
       const path = [];
       if (mv.active && !mv.arrived) for (let k = mv.i; k < mv.n; k++) path.push([mv.xs[k], mv.zs[k]]);
       return {
+        plant, jumps, gun: foe.gun, belY,
         running, level, state, sub: state === 'hold' ? hold.sub : null, plan, stage, post, postKind: post >= 0 ? pts[post].kind : null,
         seen, sightT, unseenT, belief: [belX, belZ], beliefValid: belValid, beliefAge: game.time - belT,
         eye: [eye.x, eye.y, eye.z], lean: leanCur, aimOff, sigma, holdingFire: why, blockedT, path, arrived: mv.arrived,

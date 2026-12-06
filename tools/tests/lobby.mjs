@@ -52,8 +52,9 @@ check('a cancelled player is not matched', !(await snap(a)).inMatch && !(await s
 await b.click('#cancel');
 
 // ---- invite: decline ----
-const inviteButton = '#online button';
-await a.click(inviteButton);
+// (players who closed their page a moment ago can still be listed, so the button is picked by name)
+const inviteButton = (name) => `#online div:has(span:text-is("${name}")) button`;
+await a.click(inviteButton('Buck'));
 check('the inviter is told they are waiting', await until(a, () => /Waiting for Buck/.test(document.getElementById('status').textContent)));
 check('the invited player gets a prompt naming the inviter', (await until(b, () => !document.getElementById('invite').classList.contains('hidden'), null, 20000)) && /Ada/.test(await text(b, '#invite-text')), await text(b, '#invite-text'));
 await b.click('#inv-no');
@@ -64,7 +65,7 @@ await sleep(1500);
 check('the declined invite does not come back', await b.evaluate(() => document.getElementById('invite').classList.contains('hidden')));
 
 // ---- invite: accept ----
-await b.click(inviteButton);
+await b.click(inviteButton('Ada'));
 check('the second invite arrives', await until(a, () => !document.getElementById('invite').classList.contains('hidden'), null, 20000));
 await a.click('#inv-yes');
 const inNet = (p) => until(p, () => __duel.game.inMatch && __duel.game.match.mode === 'net', null, 30000);
