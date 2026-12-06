@@ -110,7 +110,12 @@ export async function place(a, b, spots) {
   const put = (p) => p.evaluate((s) => { const g = __duel.game, at = s[g.me.side]; g.me.pos.set(at[0], at[1], at[2]); g.me.vy = 0; g.me.grounded = true; g.me.yaw = g.me.side === 0 ? 0 : Math.PI; g.me.pitch = 0; }, spots);
   await put(a); await put(b);
   const seen = (p) => until(p, (s) => { const g = __duel.game, at = s[g.foe.side]; return Math.hypot(g.foe.pos.x - at[0], g.foe.pos.z - at[2]) < 0.15; }, spots, 15000);
-  return (await seen(a)) && (await seen(b));
+  const ok = (await seen(a)) && (await seen(b));
+  if (!ok) { // say what each browser shows, so a failure can be understood from the log
+    const where = (p) => p.evaluate(() => { const g = __duel.game, m = g.match, f = (v) => v.toArray().map((x) => +x.toFixed(2)); return { phase: m.phase, round: m.round, side: g.me.side, me: f(g.me.pos), foe: f(g.foe.pos), meAlive: g.me.alive, grounded: g.me.grounded, keys: Object.keys(g.controller.input.keys).filter((k) => g.controller.input.keys[k]), link: !!(m.link && m.link.open) }; });
+    note('place failed. spots ' + JSON.stringify(spots) + ' A ' + JSON.stringify(await where(a)) + ' B ' + JSON.stringify(await where(b)));
+  }
+  return ok;
 }
 
 // Turns the local player until the centre dot is on the opponent. Uses only the contracts:
@@ -136,7 +141,9 @@ export const aim = (page) => page.evaluate(async () => {
     me.yaw -= ((uCam + uBul) / 2) / D0; me.pitch += Math.atan2(vCam, dist) * 0.9;
     if (Math.abs(uCam + uBul) < 0.02 && Math.abs(vCam) < 0.05) break;
   }
-  return { uCam: +uCam.toFixed(3), uBul: +uBul.toFixed(3), vCam: +vCam.toFixed(3), ok: Math.abs(uCam) < 0.33 && Math.abs(uBul) < 0.33 && Math.abs(vCam) < 0.4 };
+  const ok = Math.abs(uCam) < 0.33 && Math.abs(uBul) < 0.33 && Math.abs(vCam) < 0.4;
+  return { uCam: +uCam.toFixed(3), uBul: +uBul.toFixed(3), vCam: +vCam.toFixed(3), ok,
+    why: ok ? undefined : { phase: g.match.phase, round: g.match.round, alive: [me.alive, foe.alive], pitch: +me.pitch.toFixed(3), y: [+me.pos.y.toFixed(2), +foe.pos.y.toFixed(2)], grounded: [me.grounded, foe.grounded], dist: +D0.toFixed(1), emote: [me.emote, foe.emote], spectating: g.match.spectating() } };
 });
 
 // Pulls the trigger through the real input path (controller.input.fire) until one shot leaves.

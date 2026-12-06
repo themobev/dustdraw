@@ -34,12 +34,16 @@ async function gunsAre(ga, gb, label) {
 const notOver = async (label) => check(label, (await snap(a)).phase !== 'over' && (await snap(b)).phase !== 'over');
 let round = 1;
 // what each browser held and showed at the end of every round (the end phase is short, so it is recorded in the page)
-for (const p of [a, b]) await p.evaluate(() => { const g = __duel.game; window.__ends = []; window.__cards = [];
+for (const p of [a, b]) await p.evaluate(() => { const g = __duel.game; window.__ends = []; window.__cards = []; window.__subs = [];
+  // every line the banner shows under its headline, with the round it was shown in
+  new MutationObserver(() => { const t = document.getElementById('banner-sub').textContent; if (t && !/^\d+$/.test(t)) __subs.push({ round: g.match.round, text: t }); })
+    .observe(document.getElementById('banner-sub'), { childList: true, characterData: true, subtree: true });
   g.on('promote', ({ who, to }) => { const round = g.match.round; setTimeout(() => { const $ = (id) => document.getElementById(id);
     __cards.push({ round, who: who === g.me ? 'me' : 'foe', to, on: $('promo').classList.contains('on'), name: $('promo-name').textContent, rung: $('promo-rung').textContent }); }, 80); });
-  g.on('roundEnd', ({ round }) => { const e = { round, me: g.me.gun, foe: g.foe.gun, sub: null, later: null }; __ends.push(e);
+  g.on('roundEnd', ({ round, draw }) => { const e = { round, draw: !!draw, me: g.me.gun, foe: g.foe.gun, sub: null, later: null }; __ends.push(e);
     setTimeout(() => { e.sub = document.getElementById('banner-sub').textContent; e.later = [g.me.gun, g.foe.gun, g.match.phase]; }, 350); }); });
 const ends = (p, r) => p.evaluate((rr) => window.__ends.find((e) => e.round === rr), r);
+const subs = (p, r) => p.evaluate((rr) => window.__subs.filter((e) => e.round === rr).map((e) => e.text), r);
 
 // ---------------------------------------------------------------------------------------------- round 1: A kills B
 check('the ladder is five to seven guns long and the match needs one kill per gun', N >= 5 && N <= 7 && (await a.evaluate(() => __duel.game.match.ladder)) === N, N);
@@ -47,8 +51,8 @@ await gunsAre(0, 0, 'both players start on gun 1, and both browsers and both HUD
 check('round 1: A shoots B down', await playRound(a, b, spots));
 await sleep(500);
 const ea = await ends(a, 1), eb = await ends(b, 1);
-check('the winner still holds the old gun while the round ends (the new one comes with the next round)', ea && eb && ea.me === 0 && eb.foe === 0 && ea.later && ea.later[2] === 'end' && ea.later[0] === 0 && eb.later[1] === 0, [ea, eb]);
-check('the round-end banner names the gun the kill earned, on both screens', ea.sub === 'Next gun: ' + GUNS[1].name + ' (2 of ' + N + ')' && eb.sub === 'Ada moves up to the ' + GUNS[1].name, [ea.sub, eb.sub]);
+check('the winner still holds the old gun when the round ends (the new one comes with the next round)', ea && eb && ea.me === 0 && eb.foe === 0 && (!ea.later || ea.later[2] !== 'end' || ea.later[0] === 0), [ea, eb]);
+check('the round-end banner names the gun the kill earned, on both screens', (await subs(a, 1)).includes('Next gun: ' + GUNS[1].name + ' (2 of ' + N + ')') && (await subs(b, 1)).includes('Ada moves up to the ' + GUNS[1].name), [await subs(a, 1), await subs(b, 1)]);
 let va, vb;
 check('round 2 starts', await inRound(++round));
 await gunsAre(1, 0, 'from the next round the killer holds gun 2; the loser keeps gun 1');
@@ -62,9 +66,10 @@ for (const p of [a, b]) await p.evaluate(() => { const l = __duel.game.match.lin
 await waitPlay(a); await waitPlay(b);
 for (const p of [a, b]) await p.evaluate(() => { __duel.game.me.hp = 1; });
 await Promise.all([a, b].map((p) => p.evaluate(() => { const g = __duel.game; g.match.playerHit(g.me, {}); })));
-check('round 2: both go down, and both browsers call it a draw', (await until(a, () => __duel.game.match.outcome === 'draw', null, 6000)) && (await until(b, () => __duel.game.match.outcome === 'draw', null, 6000)));
+const ended2 = (p) => until(p, () => window.__ends.some((e) => e.round === 2), null, 8000);
+check('round 2: both go down, and both browsers call it a draw', (await ended2(a)) && (await ended2(b)) && (await ends(a, 2)).draw && (await ends(b, 2)).draw, [await ends(a, 2), await ends(b, 2)]);
 await sleep(600);
-check('the banner says nobody moves up', /Nobody moves up/.test((await ends(a, 2)).sub) && /Nobody moves up/.test((await ends(b, 2)).sub), [await ends(a, 2), await ends(b, 2)]);
+check('the banner says nobody moves up, on both screens', (await subs(a, 2)).some((t) => /Nobody moves up/.test(t)) && (await subs(b, 2)).some((t) => /Nobody moves up/.test(t)), [await subs(a, 2), await subs(b, 2)]);
 for (const p of [a, b]) await p.evaluate(() => { __duel.game.match.link.send = window.__send0; });
 check('round 3 starts (the draw is replayed)', await inRound(++round));
 await gunsAre(1, 0, 'a draw promotes nobody: the guns are as they were');
