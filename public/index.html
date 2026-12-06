@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dustdraw</title>
+<meta name="description" content="Dustdraw: a one-on-one cowboy pistol duel in the browser. Two pistols, one street, first to five rounds.">
+<meta name="theme-color" content="#26180e">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2326180e'/%3E%3Cpath d='M16 4l3.5 8 8.5.8-6.4 5.7 1.9 8.5L16 22.6 8.5 27l1.9-8.5L4 12.8l8.5-.8z' fill='%23e3b24a'/%3E%3Ccircle cx='16' cy='16' r='2.6' fill='%2326180e'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
+</head>
+<body>
+<canvas id="view"></canvas>
+<noscript><div class="fatal"><div class="card"><h2>Dustdraw</h2><p>This game needs JavaScript switched on.</p></div></div></noscript>
+<div id="fatal" class="fatal hidden"><div class="card"><h2>Dustdraw cannot start</h2><p></p></div></div>
+
+<!-- The aim point. Fixed at the exact centre of the screen; nothing ever moves it. -->
+<div id="dot" aria-hidden="true"></div>
+
+<!-- In-match display (hud.js). Nothing here takes clicks except the menu and the result screen. -->
+<div id="hud" class="hidden">
+  <svg id="ring" viewBox="0 0 44 44" aria-hidden="true">
+    <circle class="track" cx="22" cy="22" r="17"></circle>
+    <circle class="fill" id="ring-fill" cx="22" cy="22" r="17" transform="rotate(-90 22 22)"></circle>
+  </svg>
+  <div id="blocked" aria-hidden="true"><i></i><i></i></div>
+  <div id="hitmark" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+  <div id="hurt" aria-hidden="true"></div>
+
+  <div id="scorebar">
+    <div class="side me"><span class="name" id="sb-me"></span><span class="pips" id="pips-me"></span></div>
+    <div class="mid" id="sb-round"></div>
+    <div class="side foe"><span class="pips" id="pips-foe"></span><span class="name" id="sb-foe"></span></div>
+  </div>
+
+  <div id="banner"><div id="banner-main"></div><div id="banner-sub"></div></div>
+  <div id="watching" class="hidden"></div>
+
+  <div id="vitals">
+    <div class="row"><span class="label">Health</span><span class="hp" id="hp"></span></div>
+    <div class="row"><span class="label">Dash</span><span class="bar"><i id="dash-fill"></i></span><span class="key" id="dash-key">Space</span></div>
+  </div>
+
+  <div id="talk">
+    <div id="talk-lines"></div>
+    <input id="talk-in" class="hidden" type="text" maxlength="100" placeholder="Say something, Enter to send" autocomplete="off">
+  </div>
+
+  <div id="pause" class="overlay hidden">
+    <div class="card">
+      <h2 id="pause-title">Click to play</h2>
+      <p class="dim" id="pause-sub"></p>
+      <button type="button" id="pause-resume" class="primary">Play</button>
+      <label id="sens-row">Mouse sensitivity <span id="sens-val"></span>
+        <input type="range" id="sens" min="0.2" max="3" step="0.05" value="1"></label>
+      <label id="vol-row">Volume <span id="vol-val"></span>
+        <input type="range" id="vol" min="0" max="1" step="0.05" value="0.7"></label>
+      <label class="check" id="mute-row"><input type="checkbox" id="mute"> Mute sound</label>
+      <button type="button" id="pause-leave" class="danger">Leave the match</button>
+      <p class="keys">WASD move · mouse look · click shoot · Space dash · Q other shoulder and gun hand · Enter chat<br>A red cross on the dot: that shot is blocked</p>
+    </div>
+  </div>
+
+  <div id="result" class="overlay hidden">
+    <div class="card">
+      <h2 id="res-title"></h2>
+      <div id="res-score"></div>
+      <p id="res-sub"></p>
+      <p id="res-note" class="dim"></p>
+      <div class="buttons">
+        <button type="button" id="res-again" class="primary">Rematch</button>
+        <button type="button" id="res-lobby">Back to the lobby</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Lobby (lobby.js), shown over the drifting view of the street. -->
+<div id="lobby">
+  <div class="panel">
+    <header>
+      <h1>Dustdraw</h1>
+      <p class="tag">Two pistols, one street. First to five rounds.</p>
+    </header>
+    <div class="cols">
+      <section class="col">
+        <label class="field">Your name
+          <input id="name" type="text" maxlength="20" placeholder="Pick a name to play online" autocomplete="off" spellcheck="false"></label>
+        <div class="buttons">
+          <button type="button" id="find" class="primary">Find a match</button>
+          <button type="button" id="cancel" class="hidden">Cancel</button>
+          <button type="button" id="sandbox">Practice against the bot</button>
+          <label class="pick" title="How good the practice bot is">Bot level
+            <select id="bot-level"><option value="easy">Easy</option><option value="normal" selected>Normal</option><option value="hard">Hard</option></select></label>
+        </div>
+        <p id="status" role="status" aria-live="polite"></p>
+        <div id="invite" class="hidden">
+          <span id="invite-text"></span>
+          <span class="buttons"><button type="button" id="inv-yes" class="primary">Accept</button><button type="button" id="inv-no">Decline</button></span>
+        </div>
+        <h3>How to play</h3>
+        <ul class="controls">
+          <li><b>W A S D</b> move</li><li><b>Mouse</b> look</li><li><b>Click</b> shoot</li><li><b>Space</b> dash</li>
+          <li><b>Q</b> other shoulder</li><li><b>Enter</b> chat</li><li><b>Esc</b> menu</li>
+        </ul>
+        <p class="dim small">Two hits take a round. The pistol is slow to ready, so make each shot count.</p>
+        <p class="dim small"><b>Q</b> swaps your shoulder and gun hand, to peek round either side of cover. A <span class="redx">red cross</span> on the dot means that shot is blocked.</p>
+      </section>
+      <section class="col" id="hub">
+        <h3>In town</h3>
+        <div id="online" class="list"></div>
+        <h3>Saloon talk</h3>
+        <div id="chatlog" class="list"></div>
+        <input id="chatin" type="text" maxlength="140" placeholder="Say something to everyone here" autocomplete="off">
+        <h3>Wins</h3>
+        <div id="wins" class="list"></div>
+      </section>
+    </div>
+  </div>
+</div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
