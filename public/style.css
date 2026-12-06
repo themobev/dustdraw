@@ -78,9 +78,8 @@ body.noaim #spread{display:none}
 #scorebar .gun.mid{text-align:center;font-size:10px;text-transform:uppercase;letter-spacing:.1em;opacity:.7}
 #gun-name{font-family:var(--slab);font-size:15px}
 /* "New gun" card: shown while the round after a kill counts down. */
-#promo{position:absolute;left:0;right:0;top:36%;text-align:center;opacity:0;pointer-events:none;zoom:var(--ui,1)}
-#promo.on{animation:promo 2.8s ease-out both}
-@keyframes promo{0%{opacity:0;transform:scale(1.25)}9%{opacity:1;transform:scale(1)}80%{opacity:1}100%{opacity:0}}
+#promo{position:absolute;left:0;right:0;top:60%;text-align:center;opacity:0;transform:scale(1.2);pointer-events:none;zoom:var(--ui,1);transition:opacity .5s,transform .5s}
+#promo.on{opacity:1;transform:scale(1);transition:opacity .18s,transform .18s}
 #promo-top{font-family:var(--slab);font-size:14px;text-transform:uppercase;letter-spacing:.22em;color:var(--brass);text-shadow:0 1px 0 #000,0 0 6px #000}
 #promo-name{font-family:var(--slab);font-size:38px;line-height:1.1;text-shadow:0 3px 0 rgba(0,0,0,.55),0 0 18px rgba(0,0,0,.6)}
 #promo-rung{font-family:var(--slab);font-size:15px;color:#ffd978;text-shadow:0 1px 0 #000,0 0 6px #000}

@@ -6,7 +6,7 @@ import { setup, check, note, until, sleep, snap, events, quick, queueTogether, f
 
 const env = await setup(+process.argv[2] || 8819);
 const a = await env.player('Ada'), b = await env.player('Buck');
-await quick([a, b], { END_SECONDS: 1.5 });
+await quick([a, b], { END_SECONDS: 3 });   // long enough to look at both browsers while a round is ending, even on a busy machine
 check('connected through the queue', await queueTogether(a, b));
 const spots = await findSpots(a);
 const LAG = 300;

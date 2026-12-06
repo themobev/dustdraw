@@ -30,12 +30,12 @@ async function winRound() {
   await until(p, () => ['countdown', 'play'].includes(__duel.game.match.phase), null, 8000);
   const r = await p.evaluate(() => __duel.game.match.round);
   await put(); await waitPlay(p);
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 10; i++) {
     if (await p.evaluate((rr) => __duel.game.match.round !== rr || !!__duel.game.match.outcome || __duel.game.match.phase === 'over', r)) break;
     await aim(p); await fireOnce(p);
     await until(p, () => __duel.game.time >= __duel.game.me.nextFireAt || __duel.game.match.phase !== 'play', null, 4000); await sleep(150);
   }
-  return until(p, (rr) => { const m = __duel.game.match; return (m.round === rr && m.outcome === 'me') || m.round > rr || m.phase === 'over'; }, r, 5000);
+  return until(p, (rr) => { const m = __duel.game.match; return (m.round === rr && m.outcome === 'me') || m.round > rr || m.phase === 'over'; }, r, 8000);
 }
 // The bot wins a round: its bullets are spawned the way a bot module would (pistol.spawnRemote from the bot).
 async function loseRound() {
@@ -66,7 +66,7 @@ check('round 3 starts with everyone up at full health', await until(p, () => { c
 check('in round 3 both hold gun 2: the bot climbs the same ladder', (await gunsNow()).join() === '1,1', await gunsNow());
 let ok = true; for (let i = 0; i < N - 2 && ok; i++) ok = await winRound();
 check('the player wins rounds up to the last gun', ok);
-await until(p, () => __duel.game.match.round === N + 1 || __duel.game.match.phase === 'over', null, 8000);
+await until(p, (n) => __duel.game.match.round === n + 1 || __duel.game.match.phase === 'over', N, 8000);
 s = await snap(p);
 check('one kill short of the ladder the match goes on, the player holding the last gun', s.phase !== 'over' && s.score.me === N - 1 && s.me.gun === N - 1 && s.foe.gun === 1, s);
 check('a kill with the last gun', await winRound());

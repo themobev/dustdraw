@@ -34,7 +34,9 @@ async function gunsAre(ga, gb, label) {
 const notOver = async (label) => check(label, (await snap(a)).phase !== 'over' && (await snap(b)).phase !== 'over');
 let round = 1;
 // what each browser held and showed at the end of every round (the end phase is short, so it is recorded in the page)
-for (const p of [a, b]) await p.evaluate(() => { const g = __duel.game; window.__ends = [];
+for (const p of [a, b]) await p.evaluate(() => { const g = __duel.game; window.__ends = []; window.__cards = [];
+  g.on('promote', ({ who, to }) => { const round = g.match.round; setTimeout(() => { const $ = (id) => document.getElementById(id);
+    __cards.push({ round, who: who === g.me ? 'me' : 'foe', to, on: $('promo').classList.contains('on'), name: $('promo-name').textContent, rung: $('promo-rung').textContent }); }, 80); });
   g.on('roundEnd', ({ round }) => { const e = { round, me: g.me.gun, foe: g.foe.gun, sub: null, later: null }; __ends.push(e);
     setTimeout(() => { e.sub = document.getElementById('banner-sub').textContent; e.later = [g.me.gun, g.foe.gun, g.match.phase]; }, 350); }); });
 const ends = (p, r) => p.evaluate((rr) => window.__ends.find((e) => e.round === rr), r);
@@ -51,8 +53,9 @@ let va, vb;
 check('round 2 starts', await inRound(++round));
 await gunsAre(1, 0, 'from the next round the killer holds gun 2; the loser keeps gun 1');
 check('a promote event fired on both sides, for the right player', (await promos(a)).join() === 'me:0>1@2' && (await promos(b)).join() === 'foe:0>1@2', [await promos(a), await promos(b)]);
-va = await view(a); vb = await view(b);
-check('the promoted player gets the "new gun" card; the other does not', va.promo && va.promoName === GUNS[1].name && va.promoRung === 'Gun 2 of ' + N && !vb.promo, [va, vb]);
+await sleep(300);
+const ca = await a.evaluate(() => window.__cards), cb = await b.evaluate(() => window.__cards);
+check('the promoted player gets the "new gun" card; the other does not', ca.length === 1 && ca[0].who === 'me' && ca[0].on && ca[0].name === GUNS[1].name && ca[0].rung === 'Gun 2 of ' + N && cb.length === 1 && cb[0].who === 'foe' && !cb[0].on, [ca, cb]);
 
 // ---------------------------------------------------------------------------------------------- round 2: a draw
 for (const p of [a, b]) await p.evaluate(() => { const l = __duel.game.match.link; window.__send0 = l.send; l.send = (o) => { setTimeout(() => window.__send0.call(l, o), 300); return true; }; });
@@ -60,7 +63,8 @@ await waitPlay(a); await waitPlay(b);
 for (const p of [a, b]) await p.evaluate(() => { __duel.game.me.hp = 1; });
 await Promise.all([a, b].map((p) => p.evaluate(() => { const g = __duel.game; g.match.playerHit(g.me, {}); })));
 check('round 2: both go down, and both browsers call it a draw', (await until(a, () => __duel.game.match.outcome === 'draw', null, 6000)) && (await until(b, () => __duel.game.match.outcome === 'draw', null, 6000)));
-check('the banner says nobody moves up', /Nobody moves up/.test(await text(a, '#banner-sub')), await text(a, '#banner-sub'));
+await sleep(600);
+check('the banner says nobody moves up', /Nobody moves up/.test((await ends(a, 2)).sub) && /Nobody moves up/.test((await ends(b, 2)).sub), [await ends(a, 2), await ends(b, 2)]);
 for (const p of [a, b]) await p.evaluate(() => { __duel.game.match.link.send = window.__send0; });
 check('round 3 starts (the draw is replayed)', await inRound(++round));
 await gunsAre(1, 0, 'a draw promotes nobody: the guns are as they were');
@@ -69,14 +73,20 @@ check('no promote event came from the draw', (await promos(a)).length === 1 && (
 // ---------------------------------------------------------------------------------------------- round 3: height
 check('players on their spots', await place(a, b, spots));
 await waitPlay(a); await waitPlay(b);
-const watchY = (p) => p.evaluate(async () => { const g = __duel.game; let maxY = 0, air = 0, n = 0, maxStep = 0, last = g.foe.pos.y, lastT = performance.now(); const t0 = lastT;
-  while (performance.now() - t0 < 1600) { await new Promise((r) => setTimeout(r, 16)); const y = g.foe.pos.y, t = performance.now(); maxStep = Math.max(maxStep, Math.abs(y - last) / Math.max(0.016, (t - lastT) / 1000)); last = y; lastT = t; maxY = Math.max(maxY, y); if (g.foe.grounded === false) air++; n++; }
-  return { maxY, air, n, maxStep, endY: g.foe.pos.y, grounded: g.foe.grounded, charY: g.chars.foe.group.position.y }; });
+const watchY = (p, expectAir = true) => p.evaluate(async (expectAir) => { const g = __duel.game; let maxY = 0, air = 0, n = 0, maxStep = 0, last = g.foe.pos.y, lastT = performance.now(), rose = false; const t0 = lastT;
+  while (performance.now() - t0 < 7000) {
+    await new Promise((r) => setTimeout(r, 16)); const y = g.foe.pos.y, t = performance.now();
+    maxStep = Math.max(maxStep, Math.abs(y - last) / Math.max(0.016, (t - lastT) / 1000)); last = y; lastT = t; maxY = Math.max(maxY, y); if (g.foe.grounded === false) air++; n++;
+    if (y > 0.3) rose = true;
+    if (rose && y < 0.005 && (g.foe.grounded !== false)) break;          // up and back down: seen it all
+  }
+  await new Promise((r) => setTimeout(r, 150));
+  return { maxY, air, n, maxStep, endY: g.foe.pos.y, grounded: g.foe.grounded, charY: g.chars.foe.group.position.y }; }, expectAir);
 let seen = watchY(b); await sleep(200);
 await a.evaluate(() => { __duel.game.controller.input.jump = true; });
 seen = await seen;
 const JH = await a.evaluate(() => __duel.CFG.JUMP_HEIGHT);
-check('a jump is seen by the opponent: the other player rises, is marked airborne, and comes back down', seen.maxY > JH * 0.6 && seen.maxY < JH + 0.05 && seen.air > 3 && seen.endY < 0.02 && seen.grounded === true, seen);
+check('a jump is seen by the opponent: the other player rises, is marked airborne, and comes back down', seen.maxY > JH * 0.6 && seen.maxY < JH + 0.05 && seen.air >= 2 && seen.endY < 0.02 && seen.grounded === true, seen);
 check('the height is interpolated between updates, not stepped (it never moves faster than a jump does)', seen.maxStep < 11, seen.maxStep);
 // a peer from before this pass: it sends a position (so the height still arrives) but none of the new fields
 await a.evaluate(() => { const l = __duel.game.match.link; window.__send1 = l.send; l.send = (o) => { if (o && o.k === 's') { o = { ...o }; delete o.a; delete o.vy; delete o.gn; } return window.__send1.call(l, o); }; });

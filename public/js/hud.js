@@ -22,7 +22,7 @@ export const TUNE = {
   CUE_EVERY: 0.07,         // seconds between "would my shot be blocked" checks
   CUE_ON_SAMPLES: 2,       // checks in a row that must agree before the cue appears ...
   CUE_OFF_SAMPLES: 3,      // ... and before it goes away
-  PROMO_MS: 2800,          // how long the "new gun" card stays up at the start of the round after a kill
+  PROMO_MS: 2600,          // how long the "new gun" card stays up at the start of the round after a kill (it sits below the dot)
   SPREAD_MIN_PX: 7,        // radius of the spread ring when the shot is true (it sits just outside the dot)
   // One line per trait on the "new gun" card (at most two are shown, in this order).
   TRAITS: [
@@ -75,7 +75,7 @@ export function createHud(game) {
     const g = GUNS[to]; if (!g) return;
     $('promo-name').textContent = g.name; $('promo-rung').textContent = 'Gun ' + (to + 1) + ' of ' + GUNS.length;
     $('promo-sub').textContent = traits(g);
-    promo.classList.remove('on'); void promo.offsetWidth; promo.classList.add('on');   // restart the animation
+    promo.classList.add('on');   // (style.css eases it in and out)
     clearTimeout(promoT); promoT = setTimeout(() => promo.classList.remove('on'), TUNE.PROMO_MS);
     game.sfx('promote');
   });

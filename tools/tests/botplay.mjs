@@ -102,7 +102,7 @@ await page.evaluate(async () => {
     g.bot.setLevel(opts.level || 'normal');
     cur = { script: opts.script, immortal: !!opts.immortal, botHit: 0, lastShot: null, gun: opts.gun };
     if (opts.gun !== undefined) me.gun = foe.gun = opts.gun;
-    let sT = 0, stillT = 9, maxBotY = 0, belowGround = 0;
+    let sT = 0, stillT = 9, maxBotY = 0, thinAir = 0;
     const b = g.world.bounds, fields = ['yaw', 'pitch', 'speed', 'moveX', 'moveZ', 'dashT', 'dashCd'];
     const script = SCRIPTS[opts.script];
     let round = 0, st = {}, tRound = 0, hist = [], histT = 0, hLos = 0, hNext = 0, prevYaw = foe.yaw, turnWin = [], revWin = [], pvx = 0, pvz = 0, blindSpot = null, blindT = 0;
@@ -151,7 +151,8 @@ await page.evaluate(async () => {
           R.playSteps++; tRound += dt;
           if (phys.cylinderOverlaps(g.world.colliders, foe.pos, CFG.PLAYER_RADIUS, CFG.PLAYER_HEIGHT, 0.01)) R.overlap++;
           if (foe.pos.x < b.minX || foe.pos.x > b.maxX || foe.pos.z < b.minZ || foe.pos.z > b.maxZ || foe.pos.y < -1e-6 || foe.pos.y > 2.6) R.outOfBounds++;
-          if (foe.grounded && foe.pos.y > 0 && phys.groundBelow(g.world.colliders, foe.pos) !== foe.pos.y) R.outOfBounds++;   // "standing" on thin air
+          // "standing" on thin air (for more than the one frame in which it steps off an edge)
+          if (foe.grounded && foe.pos.y > 0 && phys.groundBelow(g.world.colliders, foe.pos) !== foe.pos.y) { if (++thinAir >= 3) R.outOfBounds++; } else thinAir = 0;
           maxBotY = Math.max(maxBotY, foe.pos.y);
           if (!isFinite(foe.pos.x + foe.pos.y + foe.pos.z) || fields.some((f) => !isFinite(foe[f]))) R.nan++;
           const dbg = g.bot.debug();
@@ -277,7 +278,7 @@ note(`dashes ${sum((r) => r.dashes)}, least movement in any 6 s: ${Math.min(...a
 check('nothing threw while simulating', all.every((r) => r.errors.length === 0), all.flatMap((r) => r.errors).slice(0, 3));
 check('no NaN reached game.foe', sum((r) => r.nan) === 0);
 check('the bot never overlapped a blocking collider', sum((r) => r.overlap) === 0, sum((r) => r.overlap));
-check('the bot never left the bounds or the ground', sum((r) => r.outOfBounds) === 0);
+check('the bot never left the bounds, sank into the ground, rose higher than a jump from a bale, or stood on thin air', sum((r) => r.outOfBounds) === 0, [sum((r) => r.outOfBounds), Math.max(...all.map((r) => r.maxBotY))]);
 const worst = all.reduce((a, r) => (r.worstWindow < a.worstWindow ? r : a));
 check('it is never stuck: outside a peek cycle it covers at least 1 m in every 6 s of play', worst.worstWindow >= 1, worst.worstWindowAt);
 check('in a peek cycle or anywhere else it never stays on one spot for more than 6 s without seeing the player', Math.max(...all.map((r) => r.worstBlind)) <= 6, all.map((r) => +r.worstBlind.toFixed(1)));
