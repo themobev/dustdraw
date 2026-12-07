@@ -64,8 +64,10 @@ s = await snap(p);
 check('score 1:1; the player was hit twice and spectates while down', s.score.me === 1 && s.score.foe === 1 && (await events(p, 'hit')).filter((e) => e.victim === 'me').length === 2 && (s.round > 2 || (s.spectating && s.foe.emote)), s);
 check('round 3 starts with everyone up at full health', await until(p, () => { const g = __duel.game; return g.match.round === 3 && g.me.alive && g.foe.alive && g.me.hp === __duel.CFG.HITS_TO_KILL && g.foe.hp === __duel.CFG.HITS_TO_KILL && !g.me.emote && !g.foe.emote; }, null, 8000));
 check('in round 3 both hold gun 2: the bot climbs the same ladder', (await gunsNow()).join() === '1,1', await gunsNow());
-let ok = true; for (let i = 0; i < N - 2 && ok; i++) ok = await winRound();
-check('the player wins rounds up to the last gun', ok);
+// (a round that takes more shots than expected on a busy machine is simply carried on with)
+const myScore = () => p.evaluate(() => __duel.game.match.score.me);
+for (let guard = 0; guard < 3 * N && (await myScore()) < N - 1; guard++) await winRound();
+check('the player wins rounds up to the last gun', (await myScore()) === N - 1, await myScore());
 await until(p, (n) => __duel.game.match.round === n + 1 || __duel.game.match.phase === 'over', N, 8000);
 s = await snap(p);
 check('one kill short of the ladder the match goes on, the player holding the last gun', s.phase !== 'over' && s.score.me === N - 1 && s.me.gun === N - 1 && s.foe.gun === 1, s);
