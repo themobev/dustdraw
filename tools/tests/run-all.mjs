@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const tests = ['lobby', 'duel', 'fullmatch', 'simul', 'forfeit', 'bot', 'polish', 'jump', 'ladder', 'botplay'];
+tests.push('perf');   // rendering budgets per quality level and the automatic quality mode
 const port = +process.argv[2] || 8815;
 const results = [];
 for (let i = 0; i < tests.length; i++) {
