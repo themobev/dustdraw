@@ -57,6 +57,7 @@
       <label id="vol-row">Volume <span id="vol-val"></span>
         <input type="range" id="vol" min="0" max="1" step="0.05" value="0.7"></label>
       <label class="check" id="mute-row"><input type="checkbox" id="mute"> Mute sound</label>
+      <label class="pick" id="gfx-row" title="Auto lowers the detail by itself if the game runs slowly">Graphics <select id="quality-pause" data-quality></select></label>
       <button type="button" id="pause-leave" class="danger">Leave the match</button>
       <p class="keys">WASD move · mouse look · click shoot · Space dash · Q other shoulder and gun hand · Enter chat<br>A red cross on the dot: that shot is blocked</p>
     </div>
@@ -93,6 +94,8 @@
           <button type="button" id="sandbox">Practice against the bot</button>
           <label class="pick" title="How good the practice bot is">Bot level
             <select id="bot-level"><option value="easy">Easy</option><option value="normal" selected>Normal</option><option value="hard">Hard</option></select></label>
+          <label class="pick" title="Auto lowers the detail by itself if the game runs slowly">Graphics
+            <select id="quality" data-quality></select></label>
         </div>
         <p id="status" role="status" aria-live="polite"></p>
         <div id="invite" class="hidden">

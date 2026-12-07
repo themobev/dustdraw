@@ -52,8 +52,9 @@ check('a cancelled player is not matched', !(await snap(a)).inMatch && !(await s
 await b.click('#cancel');
 
 // ---- invite: decline ----
-const inviteButton = '#online button';
-await a.click(inviteButton);
+// by name: a player from an earlier part of this test may still be listed as online for a while
+const inviteButton = (name) => `#online div:has-text("${name}") button`;
+await a.click(inviteButton('Buck'));
 check('the inviter is told they are waiting', await until(a, () => /Waiting for Buck/.test(document.getElementById('status').textContent)));
 check('the invited player gets a prompt naming the inviter', (await until(b, () => !document.getElementById('invite').classList.contains('hidden'), null, 20000)) && /Ada/.test(await text(b, '#invite-text')), await text(b, '#invite-text'));
 await b.click('#inv-no');
@@ -64,7 +65,7 @@ await sleep(1500);
 check('the declined invite does not come back', await b.evaluate(() => document.getElementById('invite').classList.contains('hidden')));
 
 // ---- invite: accept ----
-await b.click(inviteButton);
+await b.click(inviteButton('Ada'));
 check('the second invite arrives', await until(a, () => !document.getElementById('invite').classList.contains('hidden'), null, 20000));
 await a.click('#inv-yes');
 const inNet = (p) => until(p, () => __duel.game.inMatch && __duel.game.match.mode === 'net', null, 30000);
@@ -76,7 +77,7 @@ check('names crossed over', (await until(a, () => __duel.game.foe.name === 'Buck
 
 // a third player sees them as busy
 const c = await env.player('Cole');
-check('others see both as in a duel, with no invite button', await until(c, () => { const rows = [...document.querySelectorAll('#online > div')]; return rows.length === 2 && rows.every((r) => /in a duel/.test(r.textContent) && !r.querySelector('button')); }, null, 20000), await text(c, '#online'));
+check('others see both as in a duel, with no invite button', await until(c, () => { const rows = [...document.querySelectorAll('#online > div')].filter((r) => /Ada|Buck/.test(r.textContent)); return rows.length === 2 && rows.every((r) => /in a duel/.test(r.textContent) && !r.querySelector('button')); }, null, 20000), await text(c, '#online'));
 
 // leaving from the menu returns to the lobby and tells the opponent
 await a.evaluate(() => { if (document.pointerLockElement) document.exitPointerLock(); });
@@ -86,7 +87,7 @@ check('leaving returns the leaver to the lobby', await until(a, () => !__duel.ga
 check('the other player wins by forfeit and is told the opponent left', (await until(b, () => __duel.game.match.phase === 'over', null, 5000)) && /Ada left the match/.test(await text(b, '#res-sub')), await text(b, '#res-sub'));
 await b.click('#res-lobby');
 check('"Back to the lobby" works', await until(b, () => !__duel.game.inMatch && !document.getElementById('lobby').classList.contains('hidden')));
-check('both show as available again', await until(c, () => { const rows = [...document.querySelectorAll('#online > div')]; return rows.length === 2 && rows.every((r) => !!r.querySelector('button')); }, null, 20000), await text(c, '#online'));
+check('both show as available again', await until(c, () => { const rows = [...document.querySelectorAll('#online > div')].filter((r) => /Ada|Buck/.test(r.textContent)); return rows.length === 2 && rows.every((r) => !!r.querySelector('button')); }, null, 20000), await text(c, '#online'));
 await a.screenshot({ path: process.env.SHOTS ? process.env.SHOTS + '/lobby.png' : undefined }).catch(() => {});
 
 // ---- no server function ----

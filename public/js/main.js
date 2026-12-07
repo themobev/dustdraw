@@ -12,11 +12,11 @@ import { createMatch } from './match.js';
 import { createLobby } from './lobby.js';
 import { createHud } from './hud.js';
 import { createBot } from './bot.js';
+import { installGrade } from './grade.js';
+import { createQuality } from './quality.js';
 
 const TUNE = {
   STEP_EVERY: 2.1,        // metres of travel between footfall sounds
-  MAX_PIXEL_RATIO: 2,     // never render at more than this many device pixels per CSS pixel
-  MAX_PIXELS: 4.2e6,      // ... nor more than this many pixels in all (a 4K or "retina" laptop screen is scaled down to it)
   HIDDEN_CATCHUP: 1.5,    // seconds of simulation at most per timer tick while the tab is hidden
 };
 
@@ -30,13 +30,16 @@ function fatal(text) {
 const canvas = document.getElementById('view');
 let renderer;
 try {
-  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+  // No antialiasing on the canvas itself: quality.js draws through a multisampled buffer at the levels that have
+  // it, which is what lets the level change while the game runs. No stencil buffer: nothing uses one.
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: false, stencil: false, powerPreference: 'high-performance' });
 } catch (e) {
   fatal('Dustdraw needs WebGL, and this browser could not start it. Try a current version of Chrome, Firefox, Edge or Safari, and check that hardware acceleration is switched on.');
   throw e;
 }
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
+installGrade(renderer);   // the tone curve every material uses (grade.js)
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(68, 1, 0.08, 300);
 
@@ -81,14 +84,9 @@ function footsteps(p) {
   if (f.d >= TUNE.STEP_EVERY) { f.d = 0; game.sfx('step', f.opts); }
 }
 
-function resize() {
-  const w = window.innerWidth, h = window.innerHeight;
-  if (!(w > 0 && h > 0)) return;
-  const ratio = Math.min(window.devicePixelRatio || 1, TUNE.MAX_PIXEL_RATIO, Math.sqrt(TUNE.MAX_PIXELS / (w * h)));
-  renderer.setPixelRatio(Math.max(0.5, ratio));
-  renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix();
-}
-window.addEventListener('resize', resize); resize();
+// Graphics quality (quality.js): sizes the drawing buffer (and re-sizes it with the window), owns the level
+// switches and draws each frame.
+game.quality = createQuality(game);
 
 // A trigger that was already held down when the round began must be let go before it fires, so nobody starts a
 // round with a shot they did not mean (holding it after that re-fires as soon as the pistol is ready, as before).
@@ -154,9 +152,10 @@ function step(dt) {
 let last = performance.now();
 function frame(now) {
   requestAnimationFrame(frame); // first, so nothing below can stop the loop
-  const dt = Math.min(0.05, Math.max(0, (now - last) / 1000)); last = now;
+  const real = now - last, dt = Math.min(0.05, Math.max(0, real / 1000)); last = now;
   step(dt);
-  try { renderer.render(scene, camera); } catch (e) { report(e); }
+  try { game.quality.render(); } catch (e) { report(e); }
+  if (!document.hidden) game.quality.frame(real);   // the automatic quality mode watches the real frame time
 }
 requestAnimationFrame(frame);
 
