@@ -672,7 +672,7 @@ export function buildWorld(scene, game) {
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(P, 3)); g.setAttribute('color', new THREE.BufferAttribute(C, 4));
-    const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }));
+    const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }));   // single pass: three otherwise draws a two-sided transparent mesh twice and rebuilds its program key each time
     m.name = 'contact'; m.renderOrder = 1; m.visible = T.CONTACT > 0; scene.add(m);
   }
 
@@ -989,7 +989,7 @@ function buildGrounding(scene, game, T, colliders, sunDir, shared) {
   g.setAttribute('position', aPos); g.setAttribute('aSeg', aSeg); g.setAttribute('aK', aK);
   g.setIndex([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
   const mat = new THREE.ShaderMaterial({
-    name: 'grounding', lights: true, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    name: 'grounding', lights: true, transparent: true, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
     blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.DstColorFactor, blendDst: THREE.ZeroFactor,
     uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.lights, { uTint: { value: new THREE.Vector3().fromArray(T.PROXY_TINT) }, uR: { value: T.PROXY_RADIUS }, uAoR: { value: T.FOOT_AO_RADIUS } }]),

@@ -235,13 +235,13 @@ export function createQuality(game) {
   // Compile every shader now, with everything switched on, into a tiny off-screen buffer: otherwise the first
   // shot (tracer, flash, bullet mark) and the first sight of the opponent each cost a visible hitch.
   try {
-    const seen = [], tiny = makeTarget(8, 8, 0);
+    const seen = [], tiny = makeTarget(8, 8, 0), tiny2 = makeTarget(8, 8, 0);
     scene.traverse((o) => { if (!o.visible) { seen.push(o); o.visible = true; } });
     renderer.setRenderTarget(tiny); renderer.render(scene, camera);
-    postMat.uniforms.tDiffuse.value = tiny.texture; renderer.render(postMesh, postCam); postMat.uniforms.tDiffuse.value = null;
+    renderer.setRenderTarget(tiny2); postMat.uniforms.tDiffuse.value = tiny.texture; renderer.render(postMesh, postCam); postMat.uniforms.tDiffuse.value = null;
     renderer.setRenderTarget(null);
     for (const o of seen) o.visible = false;
-    tiny.dispose(); renderer.shadowMap.needsUpdate = true;
+    tiny.dispose(); tiny2.dispose(); renderer.shadowMap.needsUpdate = true;
   } catch (e) { renderer.setRenderTarget(null); }
   return q;
 }

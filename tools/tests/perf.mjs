@@ -4,7 +4,7 @@
 //     that only the highest level redraws the shadow map every frame, dust counts;
 //   * that switching levels compiles no shader and changes nothing that matters for play (same objects drawn,
 //     same fog and camera, same map colliders as the map had before this file existed);
-//   * memory allocated per frame by the world and the renderer;
+//   * memory allocated per frame by the world update and by drawing;
 //   * the automatic mode: holds still at 60 fps, steps down under slow frames, ignores hitches, and settles on a
 //     machine that can run medium but not high (bounded number of changes, then none).
 // Usage: node tools/tests/perf.mjs [port]
@@ -20,14 +20,13 @@ const BUDGET = {
   high:   { calls: 112, triangles: 76000, pixels: 4.2e6 },
 };
 const WORLD_CALLS = 10;                 // draw calls for the world alone (lobby view, no characters), low level
-const ALLOC_WORLD_BYTES = 64;           // bytes allocated per world.update() call (should be none)
-const ALLOC_FRAME_BYTES = 9000;         // bytes allocated per step + render (whole game, practice match running)
+const ALLOC_WORLD_BYTES = 64;           // bytes allocated per world.update() call (measured: under 10)
+const ALLOC_DRAW_BYTES = 1024;          // bytes allocated per quality.render() (three.js's own bookkeeping; measured 20 to 200)
 const MAP_HASH = '0eb05638c01301a934c49bdad4438a7a227c9d49';   // colliders, spawns, bounds, nav, dims, sunDir at commit 8dd55f8
 
 const env = await setup(+process.argv[2] || 8815);
 const { chromium } = createRequire(import.meta.url)('playwright');
-// A browser of our own: the heap measurements need two extra flags.
-const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--enable-precise-memory-info', '--js-flags=--expose-gc'] });
+const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
 async function open(viewport, deviceScaleFactor = 1) {
   const page = await (await browser.newContext({ viewport, deviceScaleFactor })).newPage();
   page.on('pageerror', (e) => env.errors.push('perf: ' + e));
@@ -88,7 +87,7 @@ const measure = (level) => p.evaluate((level) => {
   return Object.assign(out, {
     buffer: [s.x, s.y], shadowEveryFrame: r.shadowMap.autoUpdate, shadowMap: g.world.gfx.sun.shadow.mapSize.x, casters,
     programs: r.info.programs.length, textures: r.info.memory.textures, geometries: r.info.memory.geometries,
-    visible: visible.sort().join(','), fog: [g.scene.fog.near, g.scene.fog.far], far: g.camera.far, fov: g.camera.fov,
+    glError: r.getContext().getError(), visible: visible.sort().join(','), fog: [g.scene.fog.near, g.scene.fog.far], far: g.camera.far, fov: g.camera.fov,
   });
 }, level);
 
@@ -99,6 +98,7 @@ for (const level of ['low', 'medium', 'high']) {
   check(`${level}: at most ${b.calls} draw calls per frame`, r.level === level && r.calls <= b.calls, r.calls);
   check(`${level}: at most ${b.triangles} triangles per frame`, r.triangles <= b.triangles, r.triangles);
 }
+check('no WebGL errors at any level', m.low.glError === 0 && m.medium.glError === 0 && m.high.glError === 0, [m.low.glError, m.medium.glError, m.high.glError]);
 check('only high redraws the shadow map every frame, with the characters in it', m.high.shadowEveryFrame && m.high.casters > 0 && !m.medium.shadowEveryFrame && !m.low.shadowEveryFrame && m.low.casters === 0 && m.medium.casters === 0, [m.low.casters, m.medium.casters, m.high.casters]);
 check('low is a big saving on high: under two thirds of the draw calls and triangles, a smaller shadow map', m.low.calls < m.high.calls * 0.67 && m.low.triangles < m.high.triangles * 0.75 && m.low.shadowMap < m.high.shadowMap, [m.low, m.high].map((r) => [r.calls, r.triangles, r.shadowMap]));
 check('dust: fewer motes at each lower level, never none', m.low.points > 0 && m.low.points < m.medium.points && m.medium.points < m.high.points, [m.low.points, m.medium.points, m.high.points]);
@@ -131,31 +131,35 @@ for (const level of ['low', 'medium', 'high']) {
 }
 await big.close();
 
-// ---- memory allocated per frame (a small window: the counts do not depend on size, and software rendering is slow)
+// ---- memory allocated per frame, from the browser's sampling heap profiler (performance.memory is no use here:
+// it also counts memory outside the JavaScript heap, and swings by tens of kilobytes a frame for no allocation).
+// A small window: the counts do not depend on size, and software rendering is slow.
 const small = await open({ width: 320, height: 180 });
 await small.click('#sandbox');
 await until(small, () => __duel.game.inMatch);
-const alloc = await small.evaluate(() => {
+const cdp = await small.context().newCDPSession(small);
+await cdp.send('HeapProfiler.enable');
+await small.evaluate(() => {
   const g = __duel.game, q = g.quality, gl = g.renderer.getContext();
-  // Bytes the heap grew per call: warm up first (code that is not yet optimised allocates for every number it
-  // touches), then the middle of five short runs, each starting from a collected heap. Short, so that no
-  // collection falls inside a run.
-  const grow = (n, fn) => {
-    for (let i = 0; i < n * 3; i++) fn(i);
-    const runs = []; for (let k = 0; k < 5; k++) { gc(); gc(); const m0 = performance.memory.usedJSHeapSize; for (let i = 0; i < n; i++) fn(i); runs.push((performance.memory.usedJSHeapSize - m0) / n); }
-    return Math.round(runs.sort((a, b) => a - b)[2]);
-  };
-  const frame = () => { __duel.step(1 / 60); q.render(); gl.finish(); };     // finish: do not let frames queue up
-  const out = {};
-  q.set('low');
-  out.world = grow(1500, (i) => g.world.update(1 / 60, 100 + i / 60));
-  for (const level of ['low', 'high']) { q.set(level); out[level] = grow(100, frame); }
-  return out;
+  window.__draw = () => { q.render(); gl.finish(); };                       // finish: do not let frames queue up
+  window.__world = () => g.world.update(1 / 60, g.time);
+  window.__frame = () => { __duel.step(1 / 60); __draw(); };
+  for (let i = 0; i < 400; i++) __frame();                                  // let the engine optimise the code first
 });
+async function sampled(fn, n, level) {
+  if (level) await small.evaluate((l) => { __duel.game.quality.set(l); for (let i = 0; i < 30; i++) __draw(); }, level);
+  await cdp.send('HeapProfiler.startSampling', { samplingInterval: 128 });
+  await small.evaluate(([fn, n]) => { for (let i = 0; i < n; i++) window[fn](); }, [fn, n]);
+  const { profile } = await cdp.send('HeapProfiler.stopSampling');
+  let total = 0; const walk = (node) => { if (!/IDLE|\(root\)/.test(node.callFrame.functionName)) total += node.selfSize; node.children.forEach(walk); };
+  walk(profile.head);
+  return Math.round(total / n);
+}
+const alloc = { world: await sampled('__world', 3000), low: await sampled('__draw', 200, 'low'), medium: await sampled('__draw', 200, 'medium'), high: await sampled('__draw', 200, 'high'), frame: await sampled('__frame', 400) };
 await small.close();
-note(`allocated per frame: world.update ${alloc.world} B; whole frame (step + render, bot playing) low ${alloc.low} B, high ${alloc.high} B`);
-check(`world.update allocates nothing (at most ${ALLOC_WORLD_BYTES} bytes per call)`, alloc.world <= ALLOC_WORLD_BYTES, alloc.world);
-check(`a whole frame allocates at most ${ALLOC_FRAME_BYTES} bytes at low and at high`, alloc.low <= ALLOC_FRAME_BYTES && alloc.high <= ALLOC_FRAME_BYTES, alloc);
+note(`allocated per call: world.update ${alloc.world} B; drawing a frame low ${alloc.low} B, medium ${alloc.medium} B, high ${alloc.high} B; step + draw with the bot playing ${alloc.frame} B`);
+check(`world.update allocates nothing to speak of (at most ${ALLOC_WORLD_BYTES} bytes per call)`, alloc.world <= ALLOC_WORLD_BYTES, alloc.world);
+check(`drawing a frame allocates at most ${ALLOC_DRAW_BYTES} bytes at every level`, alloc.low <= ALLOC_DRAW_BYTES && alloc.medium <= ALLOC_DRAW_BYTES && alloc.high <= ALLOC_DRAW_BYTES, alloc);
 
 // ---- the automatic mode, driven with forced frame times (its clock is the frame times it is fed)
 const auto = await p.evaluate(() => {

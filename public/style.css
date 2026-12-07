@@ -97,6 +97,7 @@ body.noaim #ring{display:none}
 .card p{margin:0}
 .card label{display:flex;flex-direction:column;gap:4px;text-align:left;font-size:14px}
 .card label.check{flex-direction:row;align-items:center;gap:8px}
+.card label.pick{flex-direction:row;align-items:center;justify-content:space-between;gap:8px;color:var(--ink)}   /* graphics quality */
 .card input[type=range]{width:100%;accent-color:var(--brass)}
 .card .keys{font-size:12px;color:var(--dim)}
 .card .buttons{justify-content:center}
